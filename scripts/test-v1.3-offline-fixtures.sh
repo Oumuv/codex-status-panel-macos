@@ -73,4 +73,40 @@ if "$BIN" --print-panel-config --self-test-panel-configuration --fixture-panel-c
   exit 1
 fi
 /usr/bin/grep -q 'panel-config-fixture:' "$TMP_DIR/error"
+PLACEMENT_CONFIG="$ROOT/Resources/default-panel-config.json"
+"$BIN" --print-panel-config --fixture-panel-config "$PLACEMENT_CONFIG" \
+  --fixture-preferences '{"showsMarketPrices":true,"showsStockPrices":true}' \
+  | /usr/bin/grep -q 'height=301 gap=14.0'
+PLACEMENT_FAILURES=0
+PLACEMENT_TOTAL=0
+for GAP in -14 0 6 7 7.5 14 300; do
+  PLACEMENT_CONFIG="$TMP_DIR/placement-gap-$GAP.json"
+  /bin/cp "$ROOT/Resources/default-panel-config.json" "$PLACEMENT_CONFIG"
+  /usr/bin/plutil -replace tracking.gapPoints -float "$GAP" "$PLACEMENT_CONFIG"
+  /usr/bin/plutil -convert json -r "$PLACEMENT_CONFIG"
+  PLACEMENT_CONFIG_SHA="$(/usr/bin/shasum -a 256 "$PLACEMENT_CONFIG" | /usr/bin/awk '{print $1}')"
+  echo "placement-fixture: delta=tracking.gapPoints:14->$GAP; fixtureSHA256=$PLACEMENT_CONFIG_SHA"
+  for MARKET in false true; do
+    for STOCK in false true; do
+      PREFERENCES="{\"showsMarketPrices\":$MARKET,\"showsStockPrices\":$STOCK}"
+      PLACEMENT_ARGS=(--self-test-placement --fixture-panel-config "$PLACEMENT_CONFIG" \
+        --fixture-preferences "$PREFERENCES")
+      /usr/bin/printf 'placement-matrix: argv='
+      printf ' %q' "$BIN" "${PLACEMENT_ARGS[@]}"
+      echo "; fixtureSHA256=$PLACEMENT_CONFIG_SHA; preferences=$PREFERENCES"
+      PLACEMENT_EXIT=0
+      "$BIN" "${PLACEMENT_ARGS[@]}" || PLACEMENT_EXIT=$?
+      echo "placement-matrix: gap=$GAP; market=$MARKET; stock=$STOCK; exit=$PLACEMENT_EXIT"
+      PLACEMENT_TOTAL=$((PLACEMENT_TOTAL + 1))
+      if (( PLACEMENT_EXIT != 0 )); then
+        PLACEMENT_FAILURES=$((PLACEMENT_FAILURES + 1))
+      fi
+    done
+  done
+done
+if (( PLACEMENT_FAILURES != 0 )); then
+  echo "placement-matrix: failed=$PLACEMENT_FAILURES/$PLACEMENT_TOTAL" >&2
+  exit 1
+fi
 echo "offline-fixtures-self-test: passed; sentinels=2/2; memory=3/3; priority=18/18; no-fallback=4/4; invalid-preferences=3/3; command-boundary=pass"
+echo "placement-matrix: passed=$PLACEMENT_TOTAL/$PLACEMENT_TOTAL"
