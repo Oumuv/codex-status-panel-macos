@@ -49,6 +49,13 @@ for MOTION in normal reduced; do
     exit 1
   fi
 done
+"$BIN" --render-preview "$TMP_DIR/tasks-top.png" --preview-task multiple >/dev/null
+"$BIN" --render-preview "$TMP_DIR/tasks-scrolled.png" --preview-task multiple-scrolled >/dev/null
+if /usr/bin/cmp -s "$TMP_DIR/tasks-top.png" "$TMP_DIR/tasks-scrolled.png"; then
+  echo "滚动后任务列表没有变化" >&2
+  exit 1
+fi
+echo "task_scroll_visual_check: passed; rows=5; overflow=scrollable"
 "$BIN" --render-preview "$TMP_DIR/collapsed.png" --collapsed >/dev/null
 "$BIN" --render-preview "$TMP_DIR/collapsed-hover.png" --collapsed --preview-hover >/dev/null
 /usr/bin/cmp "$TMP_DIR/collapsed.png" "$TMP_DIR/collapsed-hover.png"

@@ -11,20 +11,6 @@ enum PanelInteractionTarget: Equatable {
     case task(Int)
 }
 
-func quotaProgressLayout(
-    in rect: NSRect, overflowCount: Int
-) -> (track: NSRect, overflow: NSRect?) {
-    guard overflowCount > 0 else { return (rect, nil) }
-    let text = "+\(overflowCount) 项未展开" as NSString
-    let font = NSFont.systemFont(ofSize: 8, weight: .medium)
-    let labelWidth = min(rect.width, ceil(text.size(withAttributes: [.font: font]).width) + 2)
-    let label = NSRect(x: rect.maxX - labelWidth, y: rect.midY - 5.5,
-                       width: labelWidth, height: 11)
-    let track = NSRect(x: rect.minX, y: rect.minY,
-                       width: max(0, label.minX - rect.minX - 8), height: rect.height)
-    return (track, label)
-}
-
 func taskProgressRowRect(index: Int, in bodyRect: NSRect) -> NSRect {
     NSRect(
         x: bodyRect.minX + 14,
@@ -1309,6 +1295,9 @@ final class QuotaPanelView: NSView {
     private var taskRowAttentionViews: [String: TaskAttentionRowView] = [:]
     private let collapsedTaskAttentionView = CollapsedTaskAttentionView(frame: .zero)
     private var attentionItems = TaskProgressSnapshot.reading.items
+    private var taskListItems = TaskProgressSnapshot.reading.items
+    private var taskRowOffset = 0
+    private var taskScrollRemainder: CGFloat = 0
     private var pendingAttentionEvents: [TaskAttentionEvent] = []
     private var taskAnimationsEnabled = false
     private var lastBallActivity: TaskBallActivity?
@@ -1421,9 +1410,45 @@ final class QuotaPanelView: NSView {
         events: [TaskAttentionEvent] = []
     ) {
         attentionItems = result.allItems
-        taskProgress = result.snapshot
+        taskListItems = TaskProgressSnapshot.uniqueItems(
+            result.allItems.isEmpty ? result.snapshot.items : result.allItems
+        )
+        let previousOffset = taskRowOffset
+        taskRowOffset = min(taskRowOffset, max(0, taskListItems.count - maximumVisibleTaskRows))
+        if taskRowOffset != previousOffset { taskScrollRemainder = 0 }
+        taskProgress = .displaying(Array(taskListItems.dropFirst(taskRowOffset)))
         enqueueAttentionEvents(events)
         updateTaskAnimationState()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.phase == .began { taskScrollRemainder = 0 }
+        let deltaY = event.scrollingDeltaY
+            * (event.hasPreciseScrollingDeltas ? 1 : taskProgressRowHeight)
+        scrollTaskList(by: deltaY, at: convert(event.locationInWindow, from: nil))
+    }
+
+    func scrollTaskList(by deltaY: CGFloat, at point: NSPoint) {
+        let maximumOffset = max(0, taskListItems.count - maximumVisibleTaskRows)
+        guard !isCollapsed, maximumOffset > 0, deltaY.isFinite,
+              taskProgressItemIndex(at: point, taskCount: taskProgress.items.count,
+                                    in: panelBodyRect()) != nil else {
+            taskScrollRemainder = 0
+            return
+        }
+        // 保留完整行，触控板的小幅位移累积到一行后再切换。
+        taskScrollRemainder = min(
+            CGFloat(maximumOffset - taskRowOffset) * taskProgressRowHeight,
+            max(-CGFloat(taskRowOffset) * taskProgressRowHeight, taskScrollRemainder - deltaY)
+        )
+        let rowChange = Int(taskScrollRemainder / taskProgressRowHeight)
+        guard rowChange != 0 else { return }
+        taskRowOffset += rowChange
+        taskScrollRemainder -= CGFloat(rowChange) * taskProgressRowHeight
+        taskProgress = .displaying(Array(taskListItems.dropFirst(taskRowOffset)))
+        syncTaskAttentionRowViews()
+        layoutSubtreeIfNeeded()
+        updateInteractionHover(at: point, animated: false)
     }
 
     var taskBallAnimationCounts: [TaskProgressKind: Int] {
@@ -1698,9 +1723,6 @@ final class QuotaPanelView: NSView {
                 || lastBallAnimationsEnabled != shouldAnimate
         else { return }
 
-        if lastBallActivity?.overflowCount != activity.overflowCount {
-            needsDisplay = true
-        }
         lastBallActivity = activity
         lastBallAnimationsEnabled = shouldAnimate
         let emphasizesUrgency = dominantKind == .waitingForInput
@@ -2057,19 +2079,6 @@ final class QuotaPanelView: NSView {
 
         let contentX = bodyRect.minX + 14
         let contentWidth = bodyRect.width - 28
-        let quotaLayout = quotaProgressLayout(
-            in: NSRect(x: contentX, y: bodyRect.minY + 65, width: contentWidth, height: 4),
-            overflowCount: ballActivity.overflowCount
-        )
-        if let overflowRect = quotaLayout.overflow {
-            drawText(
-                "+\(ballActivity.overflowCount) 项未展开",
-                in: overflowRect,
-                font: .systemFont(ofSize: 8, weight: .medium),
-                color: NSColor.white.withAlphaComponent(0.72),
-                alignment: .right
-            )
-        }
         let hideButton = hideButtonRect(in: bodyRect)
         let hideButtonPath = NSBezierPath(roundedRect: hideButton, xRadius: 8, yRadius: 8)
         NSColor.white.withAlphaComponent(isHideButtonHovered ? 0.20 : 0.11).setFill()
@@ -2502,10 +2511,7 @@ final class QuotaPanelView: NSView {
 
         if let rawPercent = presentation.progressPercent {
             let percent = max(0, min(100, rawPercent))
-            let trackRect = quotaProgressLayout(
-                in: NSRect(x: x, y: top + 55, width: width, height: 4),
-                overflowCount: ballActivity.overflowCount
-            ).track
+            let trackRect = NSRect(x: x, y: top + 55, width: width, height: 4)
             let track = NSBezierPath(
                 roundedRect: trackRect,
                 xRadius: 2,

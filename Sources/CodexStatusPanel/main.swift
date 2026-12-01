@@ -126,7 +126,7 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
                 rawValue: CommandLine.arguments[modeFlag + 1]
               )
         else {
-            fputs("用法：--preview-task <showcase|reading|running|waiting|completed|failed|idle|multiple|counts>\n", stderr)
+            fputs("用法：--preview-task <showcase|reading|running|waiting|completed|failed|idle|multiple|multiple-scrolled|counts>\n", stderr)
             exit(1)
         }
         taskMode = parsed

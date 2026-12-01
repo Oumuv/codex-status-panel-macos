@@ -1085,7 +1085,7 @@ private func taskProgressIncrementalFailures(now: Date) throws -> [String] {
             && orcaReader.lastReadDiagnostics.incrementalReadCount == 1
             && makeReader { [orcaURL] }.read(at: messageDate).items.first?.title == "排查 Orca 标题"
     )
-    let orcaNextMessage = orcaMessage.replacingOccurrences(of: "排查 Orca 标题", with: "新一轮 Orca 任务")
+    let orcaNextMessage = #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n=== CLI COMMANDS ===\nCoordinator instructions.\n=== TASK ===\n新一轮 Orca 任务"}]}}"#
     let nextOrcaDate = try append(Data("\(completed)\n\(started)\n\(orcaNextMessage)\n".utf8), to: orcaURL)
     record(
         "orca-next-turn-title",
@@ -1129,6 +1129,197 @@ private func taskProgressIncrementalFailures(now: Date) throws -> [String] {
             && abortedReader.lastReadDiagnostics.incrementalReadCount == 1
     )
 
+    return failures
+}
+
+private func orcaTaskTitleFailures(now: Date) throws -> [String] {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let firstID = "12345678-1234-4abc-8def-1234567890ab"
+    let secondID = "87654321-4321-4cba-8fed-ba0987654321"
+    let unknownID = "abcdef12-3456-4abc-8def-abcdef123456"
+    func agent(
+        _ id: String, _ title: String, kind: String = "chat", host: String = "local",
+        threadID: String? = nil
+    ) -> [String: Any] {
+        var value: [String: Any] = [
+            "orcaSessionId": id, "kind": kind, "agent": "codex", "hostId": host, "title": title,
+        ]
+        value["threadId"] = threadID
+        return value
+    }
+    func response(_ agents: [[String: Any]]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["ok": true, "result": ["agents": agents]])
+    }
+    var currentData: Data? = try response([
+        agent(firstID.uppercased(), "核实标准 UniApp 构建"),
+        agent(secondID, "构建独立安卓离线界面测试 APK"),
+        agent(unknownID, "远端同名会话", host: "remote"),
+        agent(unknownID, "终端会话", kind: "terminal"),
+        agent(unknownID, "  "),
+        agent("invalid id", "无效 ID"),
+    ])
+    var loads = 0
+    let titles = OrcaTaskTitleReader {
+        loads += 1
+        return currentData
+    }
+    var failures: [String] = []
+    func record(_ name: String, _ condition: @autoclosure () -> Bool) {
+        if !condition() { failures.append(name) }
+    }
+    record("filter-unrelated-agents", OrcaTaskTitleReader.titles(from: currentData!)?.bySessionID == [
+        firstID: "核实标准 UniApp 构建", secondID: "构建独立安卓离线界面测试 APK",
+    ])
+    record("reject-invalid-json", OrcaTaskTitleReader.titles(from: Data("invalid".utf8)) == nil)
+    record("reject-error-response", OrcaTaskTitleReader.titles(from: Data(#"{"ok":false}"#.utf8)) == nil)
+
+    let started = #"{"type":"event_msg","payload":{"type":"task_started"}}"#
+    let regularURL = directory.appendingPathComponent("regular.jsonl")
+    try Data("\(started)\n".utf8).write(to: regularURL)
+    func makeReader(_ urls: [URL]) -> CodexTaskProgressReader {
+        CodexTaskProgressReader(rolloutURLsProvider: { urls }, threadTitlesOverride: [:],
+                                unreadThreadIDsOverride: [], orcaTitleReader: titles)
+    }
+    _ = makeReader([regularURL]).read(at: now)
+    record("ordinary-task-does-not-query-orca", loads == 0)
+
+    var urls: [URL] = []
+    for (index, id) in [firstID, secondID, unknownID].enumerated() {
+        let prompt = """
+        You are working inside Orca, a multi-agent IDE. You are a dispatched worker.
+        Your coordinator's Orca session ID is: orca_session_id:\(unknownID)
+        Your Orca session ID is: orca_session_id:\(id.uppercased())
+        === TASK ===
+        任务正文 \(index)
+        """
+        let payload: [String: Any] = index == 1
+            ? ["type": "user_message", "message": prompt]
+            : ["type": "message", "role": "user", "content": [["type": "input_text", "text": prompt]]]
+        let data = try JSONSerialization.data(withJSONObject: [
+            "type": index == 1 ? "event_msg" : "response_item", "payload": payload,
+        ])
+        let message = String(decoding: data, as: UTF8.self)
+        let lines = index == 1 ? [message, started] : [started, message]
+        let url = directory.appendingPathComponent("worker-\(index).jsonl")
+        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: url)
+        urls.append(url)
+    }
+    let reader = makeReader(urls)
+    let expected = Set(["核实标准 UniApp 构建", "构建独立安卓离线界面测试 APK", "任务正文 2"])
+    record("exact-worker-id-not-coordinator", Set(reader.readResult(at: now).allItems.map(\.title)) == expected)
+    record("one-query-for-multiple-workers", loads == 1)
+    _ = reader.readResult(at: now.addingTimeInterval(1))
+    record("query-is-throttled", loads == 1)
+    currentData = try response([agent(firstID, "重命名后的 Orca 标签")])
+    let renamed = reader.readResult(at: now.addingTimeInterval(16))
+    record("rename-without-log-changes", renamed.allItems.contains { $0.title == "重命名后的 Orca 标签" }
+           && reader.lastReadDiagnostics.bytesRead == 0 && loads == 2)
+    record("missing-worker-falls-back", renamed.allItems.contains { $0.title == "任务正文 1" })
+    currentData = nil
+    record("unavailable-keeps-cache", reader.readResult(at: now.addingTimeInterval(32)).allItems
+        .contains { $0.title == "重命名后的 Orca 标签" })
+    currentData = try response([])
+    record("removed-worker-falls-back", reader.readResult(at: now.addingTimeInterval(48)).allItems
+        .contains { $0.title == "任务正文 0" })
+
+    let lateURL = directory.appendingPathComponent("late.jsonl")
+    try Data("\(started)\n".utf8).write(to: lateURL)
+    let lateReader = makeReader([lateURL])
+    _ = lateReader.read(at: now.addingTimeInterval(49))
+    let handle = try FileHandle(forWritingTo: lateURL)
+    defer { try? handle.close() }
+    try handle.seekToEnd()
+    let message = #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"You are working inside Orca, a multi-agent IDE.\nYour Orca session ID is: orca_session_id:\#(firstID)\n=== TASK ===\n延迟到达的任务正文"}]}}"#
+    try handle.write(contentsOf: Data("\(message)\n".utf8))
+    currentData = try response([agent(firstID, "延迟到达的 Orca 标签")])
+    record("incremental-worker-id", lateReader.read(at: now.addingTimeInterval(64)).items.first?.title
+           == "延迟到达的 Orca 标签" && lateReader.lastReadDiagnostics.incrementalReadCount == 1)
+    let largeURL = directory.appendingPathComponent("large-orca.jsonl")
+    let metadata = #"{"type":"session_meta","payload":{"originator":"orca_desktop"}}"#
+    let largeLog = "\(metadata)\n\(started)\n\(message)\n"
+        + String(repeating: "x", count: 1_100_000) + "\n\(started)\n"
+    try Data(largeLog.utf8).write(to: largeURL)
+    record("worker-id-outside-log-tail", makeReader([largeURL]).read(at: now.addingTimeInterval(65))
+        .items.first?.title == "延迟到达的 Orca 标签")
+
+    let firstThreadID = "11111111-1234-4abc-8def-1234567890ab"
+    let secondThreadID = "22222222-4321-4cba-8fed-ba0987654321"
+    let legacyID = "codex_70c5bb37_07ae_49d5_912a_43619c3067cc"
+    let legacyThreadID = "33333333-4321-4cba-8fed-ba0987654321"
+    let ordinaryAgents = [
+        agent(firstID, "第一个 Orca 标签", threadID: firstThreadID.uppercased()),
+        agent(secondID, "第二个 Orca 标签", threadID: secondThreadID),
+        agent(legacyID, "旧格式 Orca 标签", threadID: legacyThreadID),
+        agent(unknownID, "远端不可覆盖", host: "remote", threadID: firstThreadID),
+    ]
+    var ordinaryData: Data? = try response(ordinaryAgents)
+    var ordinaryLoads = 0
+    let ordinaryTitles = OrcaTaskTitleReader {
+        ordinaryLoads += 1
+        return ordinaryData
+    }
+    func ordinaryLog(_ threadID: String, originator: String = "orca_desktop") -> String {
+        let metadata = #"{"type":"session_meta","payload":{"id":"\#(threadID)","originator":"\#(originator)","cwd":"/tmp/same-project"}}"#
+        let message = #"{"type":"event_msg","payload":{"type":"user_message","message":"确认"}}"#
+        return "\(metadata)\n\(started)\n\(message)\n"
+    }
+    var ordinaryURLs: [URL] = []
+    for (index, id) in [firstThreadID, secondThreadID, legacyThreadID].enumerated() {
+        let name = index == 0 ? "ordinary-\(id).jsonl" : "ordinary-\(index).jsonl"
+        let url = directory.appendingPathComponent(name)
+        try Data(ordinaryLog(id).utf8).write(to: url)
+        ordinaryURLs.append(url)
+    }
+    let cliURL = directory.appendingPathComponent("rollout-\(firstThreadID).jsonl")
+    try Data(ordinaryLog(firstThreadID, originator: "codex-tui").utf8).write(to: cliURL)
+    let ordinaryReader = CodexTaskProgressReader(
+        rolloutURLsProvider: { ordinaryURLs + [cliURL] },
+        threadTitlesOverride: [firstThreadID: "旧的 Codex 会话名"],
+        unreadThreadIDsOverride: [], orcaTitleReader: ordinaryTitles
+    )
+    let ordinary = ordinaryReader.readResult(at: now)
+    record("ordinary-orca-uses-thread-id-without-worker-prompt",
+           Set(ordinary.allItems.filter { $0.target?.client == .orca }.map(\.title))
+            == Set(["第一个 Orca 标签", "第二个 Orca 标签", "旧格式 Orca 标签"]))
+    record("non-orca-session-keeps-index-title", ordinary.allItems.contains {
+        $0.target?.client == .cli && $0.title == "旧的 Codex 会话名"
+    })
+    record("ordinary-chats-share-one-query", ordinaryLoads == 1)
+    let confirmHandle = try FileHandle(forWritingTo: ordinaryURLs[0])
+    try confirmHandle.seekToEnd()
+    try confirmHandle.write(contentsOf: Data((#"{"type":"event_msg","payload":{"type":"user_message","message":"继续修复"}}"# + "\n").utf8))
+    try confirmHandle.close()
+    let continued = ordinaryReader.readResult(at: now.addingTimeInterval(1))
+    record("followup-message-does-not-replace-orca-title", continued.allItems.contains {
+        $0.target?.client == .orca && $0.target?.threadID == firstThreadID && $0.title == "第一个 Orca 标签"
+    })
+    record("ordinary-query-is-throttled", ordinaryLoads == 1)
+    ordinaryData = try response([agent(firstID, "重命名的普通聊天", threadID: firstThreadID)])
+    let ordinaryRenamed = ordinaryReader.readResult(at: now.addingTimeInterval(16))
+    record("ordinary-rename-without-log-changes", ordinaryRenamed.allItems.contains {
+        $0.title == "重命名的普通聊天"
+    } && ordinaryReader.lastReadDiagnostics.bytesRead == 0 && ordinaryLoads == 2)
+    record("unmapped-ordinary-session-falls-back", ordinaryRenamed.allItems.contains {
+        $0.target?.threadID == secondThreadID && $0.title == "确认"
+    })
+    ordinaryData = nil
+    record("ordinary-unavailable-keeps-cache", ordinaryReader.readResult(at: now.addingTimeInterval(32))
+        .allItems.contains { $0.title == "重命名的普通聊天" })
+    let unavailableReader = CodexTaskProgressReader(
+        rolloutURLsProvider: { [ordinaryURLs[1]] }, threadTitlesOverride: [:],
+        unreadThreadIDsOverride: [], orcaTitleReader: OrcaTaskTitleReader { nil }
+    )
+    record("ordinary-unavailable-without-cache-falls-back", unavailableReader.read(at: now)
+        .items.first?.title == "确认")
+    let ambiguousData = try response([
+        agent(firstID, "标签一", threadID: firstThreadID),
+        agent(secondID, "标签二", threadID: firstThreadID),
+        agent(legacyID, "无效线程", threadID: "invalid-thread"),
+    ])
+    record("ambiguous-thread-title-is-not-guessed", OrcaTaskTitleReader.titles(from: ambiguousData)?
+        .byThreadID.isEmpty == true)
     return failures
 }
 
@@ -1420,6 +1611,46 @@ func runTaskProgressSelfTest() -> Never {
         exit(1)
     }
 
+    let workerPreamble = """
+    You are working inside Orca, a multi-agent IDE. You are a dispatched worker.
+    Your task ID is: task_fixture
+    === CLI COMMANDS ===
+    Coordinator instructions.
+    === AFTER YOU SEND worker_done ===
+    Return to an idle prompt.
+    === SUB-DISPATCH ===
+    No helper workers.
+    === TASK ===
+    """
+    let workerTitleCases = [
+        ("dispatch", workerPreamble + "\n修复移动端布局", "修复移动端布局"),
+        ("distinct-dispatch", workerPreamble + "\n检查离线构建", "检查离线构建"),
+        ("crlf", workerPreamble.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n检查模拟器", "检查模拟器"),
+        ("empty-task", workerPreamble + "\n ", "Codex 任务"),
+        ("missing-task", "You are working inside Orca, a multi-agent IDE.", "Codex 任务"),
+        ("ordinary-marker", "解释 === TASK === 的含义", "解释 === TASK === 的含义"),
+        ("ordinary-multiline", "检查文档\n=== TASK ===\n保留正文", "检查文档 === TASK === 保留正文"),
+    ]
+    for (name, prompt, expected) in workerTitleCases {
+        let payloads: [[String: Any]] = [
+            ["type": "user_message", "message": prompt],
+            ["type": "message", "role": "user", "content": [
+                ["type": "input_text", "text": prompt],
+            ]],
+        ]
+        for (type, payload) in zip(["event_msg", "response_item"], payloads) {
+            let data = try! JSONSerialization.data(withJSONObject: ["type": type, "payload": payload])
+            let message = String(decoding: data, as: UTF8.self)
+            for lines in [[message, started], [started, message]] {
+                let snapshot = CodexTaskProgressReader.parse(lines: lines, modificationDate: now, now: now)
+                guard snapshot.items.first?.title == expected else {
+                    fputs("Orca worker title case \(name) (\(type)) failed\n", stderr)
+                    exit(1)
+                }
+            }
+        }
+    }
+
     let threadID = "12345678-1234-4abc-8def-1234567890ab"
     let rolloutURL = URL(fileURLWithPath: "/tmp/rollout-2026-07-16T16-52-47-\(threadID).jsonl")
     guard CodexTaskProgressReader.resolvedTitle(
@@ -1429,6 +1660,14 @@ func runTaskProgressSelfTest() -> Never {
     ) == "正式任务名称"
     else {
         fputs("task index title mapping failed\n", stderr)
+        exit(1)
+    }
+    guard CodexTaskProgressReader.resolvedTitle(
+        for: rolloutURL,
+        indexedTitles: [threadID: "You are working inside Orca, a multi-agent IDE. You are… (2)"],
+        fallback: "修复移动端布局"
+    ) == "修复移动端布局" else {
+        fputs("Orca boilerplate index title must not override the task\n", stderr)
         exit(1)
     }
 
@@ -1634,6 +1873,17 @@ func runTaskProgressSelfTest() -> Never {
                 + "\n",
             stderr
         )
+        exit(1)
+    }
+
+    do {
+        let failures = try orcaTaskTitleFailures(now: now)
+        guard failures.isEmpty else {
+            fputs("Orca task title checks failed: \(failures.joined(separator: ", "))\n", stderr)
+            exit(1)
+        }
+    } catch {
+        fputs("Orca task title fixture failed: \(error.localizedDescription)\n", stderr)
         exit(1)
     }
 
@@ -2076,18 +2326,6 @@ func runTaskProgressSelfTest() -> Never {
         exit(1)
     }
 
-    let fullQuotaTrack = NSRect(x: 21, y: 69, width: 186, height: 4)
-    let overflowLayoutChecks = [0, 1, 2, 99, 9999].allSatisfy { count -> Bool in
-        let layout = quotaProgressLayout(in: fullQuotaTrack, overflowCount: count)
-        guard count > 0 else { return layout.track == fullQuotaTrack && layout.overflow == nil }
-        guard let label = layout.overflow else { return false }
-        let textWidth = ("+\(count) 项未展开" as NSString).size(withAttributes: [
-            .font: NSFont.systemFont(ofSize: 8, weight: .medium),
-        ]).width
-        return label.width >= textWidth && label.maxX == fullQuotaTrack.maxX
-            && label.midY == fullQuotaTrack.midY && layout.track.width > 0
-            && layout.track.maxX + 8 <= label.minX && !layout.track.intersects(label)
-    }
     hoverView.isCollapsed = false
     let sixItems = Array(sameStateItems.prefix(6))
     hoverView.applyTaskProgress(TaskProgressReadResult(
@@ -2102,12 +2340,55 @@ func runTaskProgressSelfTest() -> Never {
         allItems: sameStateItems, snapshot: .displaying(sameStateItems)
     )
     hoverView.applyTaskProgress(sevenItemsResult)
-    let overflowCountRepaints = overflowRepaintRequests == 1
     hoverView.applyTaskProgress(sevenItemsResult)
-    let identicalOverflowDoesNotRepaint = overflowRepaintRequests == 1
+    let hiddenChangesDoNotRepaint = overflowRepaintRequests == 0
     overflowRepaintObservation.invalidate()
-    guard overflowLayoutChecks, overflowCountRepaints, identicalOverflowDoesNotRepaint else {
-        fputs("quota overflow layout self-test failed: geometry=\(overflowLayoutChecks); countRepaints=\(overflowCountRepaints); identicalDoesNotRepaint=\(identicalOverflowDoesNotRepaint)\n", stderr)
+    var scrollChecks = [hiddenChangesDoNotRepaint]
+    let originalSize = hoverView.frame.size
+    let rowHeight = taskProgressRowHeight
+    hoverView.scrollTaskList(by: -rowHeight, at: .zero)
+    scrollChecks.append(hoverView.taskProgress.items == Array(sameStateItems.prefix(5)))
+    hoverView.scrollTaskList(by: -rowHeight / 2, at: hoverPoint)
+    scrollChecks.append(hoverView.taskProgress.items.first == sameStateItems[0])
+    hoverView.scrollTaskList(by: -rowHeight / 2, at: hoverPoint)
+    hoverView.applyTaskProgress(sevenItemsResult)
+    scrollChecks.append(hoverView.taskProgress.items == Array(sameStateItems[1...5]))
+    let departingRows = hoverView.subviews.filter { $0.frame == firstRow }
+    hoverView.scrollTaskList(by: -rowHeight * 100, at: hoverPoint)
+    scrollChecks.append(hoverView.taskProgress.items == Array(sameStateItems[2...6])
+        && hoverView.frame.size == originalSize && hoverView.hoveredInteraction == .task(0)
+        && !departingRows.isEmpty && departingRows.allSatisfy { $0.superview == nil })
+    hoverView.scrollTaskList(by: -rowHeight * 100, at: hoverPoint)
+    hoverView.scrollTaskList(by: rowHeight, at: hoverPoint)
+    scrollChecks.append(hoverView.taskProgress.items.first == sameStateItems[1])
+    var openedTask: TaskProgressItem?
+    hoverView.onOpenTask = { openedTask = $0 }
+    if let click = NSEvent.mouseEvent(
+        with: .leftMouseDown, location: hoverView.convert(hoverPoint, to: nil),
+        modifierFlags: [], timestamp: 0, windowNumber: 0,
+        context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+    ) {
+        hoverView.mouseDown(with: click)
+    }
+    scrollChecks.append(openedTask == sameStateItems[1])
+    hoverView.isCollapsed = true
+    hoverView.scrollTaskList(by: rowHeight, at: hoverPoint)
+    scrollChecks.append(hoverView.taskProgress.items.first == sameStateItems[1])
+    hoverView.isCollapsed = false
+    hoverView.scrollTaskList(by: rowHeight * 100, at: hoverPoint)
+    hoverView.scrollTaskList(by: rowHeight * 100, at: hoverPoint)
+    hoverView.scrollTaskList(by: -rowHeight, at: hoverPoint)
+    scrollChecks.append(hoverView.taskProgress.items.first == sameStateItems[1])
+    hoverView.applyTaskProgress(TaskProgressReadResult(
+        allItems: [attentionRunning, attentionRunning, attentionFailed],
+        snapshot: .displaying([attentionRunning, attentionFailed])
+    ))
+    hoverView.scrollTaskList(by: -rowHeight, at: hoverPoint)
+    scrollChecks.append(hoverView.taskProgress.items == [attentionRunning, attentionFailed])
+    hoverView.applyTaskProgress(TaskProgressReadResult(allItems: [], snapshot: .idle))
+    scrollChecks.append(hoverView.taskProgress == .idle)
+    guard scrollChecks.allSatisfy({ $0 }) else {
+        fputs("task list scrolling self-test failed: \(scrollChecks.enumerated().filter { !$0.element }.map(\.offset))\n", stderr)
         exit(1)
     }
 
@@ -2136,7 +2417,7 @@ func runTaskProgressSelfTest() -> Never {
         exit(1)
     }
 
-    print("task-progress-self-test: lifecycle=13/13; title=pass; visibility=pass; filtering=pass; incremental=19/19; pi=10/10; navigation=\(navigationChecks.count)/\(navigationChecks.count); attention=9/9; animation=4/4; ball-effects=9/9; energy=\(energyChecks.count)/\(energyChecks.count); interaction=\(interactionChecks.count)/\(interactionChecks.count); text-effects=10/10; celebration=17/17; list=pass; layout=pass; icons=4/4; balls=5/5")
+    print("task-progress-self-test: lifecycle=13/13; title=pass; visibility=pass; filtering=pass; incremental=19/19; pi=10/10; navigation=\(navigationChecks.count)/\(navigationChecks.count); attention=9/9; animation=4/4; ball-effects=9/9; energy=\(energyChecks.count)/\(energyChecks.count); interaction=\(interactionChecks.count)/\(interactionChecks.count); scroll=\(scrollChecks.count)/\(scrollChecks.count); text-effects=10/10; celebration=17/17; list=pass; layout=pass; icons=4/4; balls=5/5")
     exit(0)
 }
 
@@ -3063,6 +3344,7 @@ enum PreviewTaskMode: String {
     case failed
     case idle
     case multiple
+    case multipleScrolled = "multiple-scrolled"
     case counts
 }
 
@@ -3184,7 +3466,7 @@ func renderPreviewOnce(
                                  taskID: "preview-\(kind.rawValue)-\($0)")
             }
         }
-    case .multiple:
+    case .multiple, .multipleScrolled:
         previewTaskItems = (0..<7).map {
             TaskProgressItem(title: "并行任务 \($0 + 1)", kind: .running,
                              taskID: "preview-\($0)")
@@ -3319,6 +3601,14 @@ func renderPreviewOnce(
     view.stockMarketState = .trading
     view.stockUpdatedText = "14:32"
     view.layoutSubtreeIfNeeded()
+    if taskMode == .multipleScrolled {
+        let firstRow = taskProgressRowRect(index: 0, in: NSRect(
+            x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
+            width: previewSize.width - panelHorizontalCanvasInset * 2, height: previewSize.height
+        ))
+        view.scrollTaskList(by: -taskProgressRowHeight * 2,
+                            at: CGPoint(x: firstRow.midX, y: firstRow.midY))
+    }
     view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion)
     if hoverInteraction {
         let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
