@@ -47,6 +47,8 @@ for EVENT in \
   /usr/bin/grep -Fq "pi.on(\"$EVENT\"" \
     "$ROOT/Resources/pi-status-bridge.ts"
 done
+echo "检查 Pi 桥接标题与事件回归（需要 Node.js 22.18+）..."
+zsh "$ROOT/scripts/test-v1.3-pi-bridge.sh"
 echo "检查认证回退自测入口..."
 "$BIN" --self-test-authentication-fallback \
   | /usr/bin/grep -q 'authentication-fallback-self-test:.*presentation=3/3'

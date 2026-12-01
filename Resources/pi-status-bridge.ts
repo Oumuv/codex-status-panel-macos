@@ -11,7 +11,6 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type {
     AgentActivityOutcome,
-    BeforeAgentStartEvent,
     ExtensionAPI,
     ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -49,15 +48,33 @@ function stateDirectory(): string {
     );
 }
 
-function titleFromPrompt(pi: ExtensionAPI, event: BeforeAgentStartEvent): string {
-    const sessionName = pi.getSessionName()?.trim();
-    if (sessionName) return sessionName.slice(0, MAX_TITLE_LENGTH);
+function compactTitle(value: string): string | undefined {
+    const title = value.replace(/\s+/g, " ").trim();
+    return title ? Array.from(title).slice(0, MAX_TITLE_LENGTH).join("") : undefined;
+}
 
-    const line = event.prompt
+function sessionTitle(name: string | undefined): string {
+    const title = name && compactTitle(name);
+    // Orca Bot 的主聊天常用 Home；这是容器名，不是任务内容。
+    return title && !/^(home|主聊天)$/i.test(title) ? title : "Pi 会话";
+}
+
+function titleFromPrompt(prompt: string): string | undefined {
+    // 只去除明确的宿主上下文块，保留同一 prompt 中后续的真实用户请求。
+    const text = prompt
+        .replace(/^\s*\[Orca:[\s\S]*?\](?=\s*(?:\r?\n|$))/gim, "")
+        .replace(/<(environment_context|system-reminder|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+        .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, "")
+        .replace(/<image\b[^>]*\/?>/gi, "");
+    // 不完整的宿主块宁可不提取，也不能把后续内部说明误当用户请求。
+    if (/^\s*\[Orca:/i.test(text)) return undefined;
+    const line = text
         .split(/\r?\n/)
         .map((value) => value.trim())
+        .filter((value) => !/^#\s*(AGENTS\.md instructions|Files mentioned by the user)|^##\s*My request for Codex:|^\[From the result of |^Orca:|^\[Orca:/i.test(value))
+        .map((value) => value.replace(/^(?:\[Image #\d+\]\s*)+/i, "").replace(/^#{1,6}\s+/, ""))
         .find((value) => value.length > 0);
-    return (line || "Pi 会话").slice(0, MAX_TITLE_LENGTH);
+    return line ? compactTitle(line) : undefined;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -69,6 +86,7 @@ export default function (pi: ExtensionAPI) {
     let agentActive = false;
     let promptDepth = 0;
     let outcome: AgentActivityOutcome = "completed";
+    let userTaskTitle: string | undefined;
 
     function reportWriteFailure(error: unknown): void {
         const detail = error instanceof Error ? error.message : String(error);
@@ -116,7 +134,7 @@ export default function (pi: ExtensionAPI) {
                 sessionFile: ctx.sessionManager.getSessionFile(),
                 mode: ctx.mode,
                 cwd: ctx.cwd,
-                title: pi.getSessionName()?.trim().slice(0, MAX_TITLE_LENGTH) || "Pi 会话",
+                title: sessionTitle(pi.getSessionName()),
                 status: "idle",
                 startedAt: now,
                 stateChangedAt: now,
@@ -168,14 +186,15 @@ export default function (pi: ExtensionAPI) {
         promptDepth = 0;
         outcome = "completed";
         state = undefined;
+        userTaskTitle = undefined;
         updateStatus(ctx, "idle");
         startHeartbeat(ctx);
     });
 
     pi.on("session_info_changed", (event, ctx) => {
-        const title = event.name?.trim();
-        if (!title) return;
-        ensureState(ctx).title = title.slice(0, MAX_TITLE_LENGTH);
+        // 自动命名/重命名不得把本轮任务重新覆盖为 Home 或会话名。
+        if (userTaskTitle) return;
+        ensureState(ctx).title = sessionTitle(event.name);
         writeState();
     });
 
@@ -183,8 +202,9 @@ export default function (pi: ExtensionAPI) {
         agentActive = true;
         promptDepth = 0;
         outcome = "completed";
+        userTaskTitle = titleFromPrompt(event.prompt) ?? userTaskTitle;
         updateStatus(ctx, "running", {
-            title: titleFromPrompt(pi, event),
+            title: userTaskTitle ?? sessionTitle(pi.getSessionName()),
             startsTask: true,
         });
     });
