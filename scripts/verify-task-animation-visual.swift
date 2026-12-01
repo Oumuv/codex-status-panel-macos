@@ -11,6 +11,7 @@ private struct Options {
     var maxCenterErrorPoints = 0.5
     var maxCircleDeltaPoints = 0.5
     var energyKind: String?
+    var clickKind: String?
     var referencePreviewPath: String?
 }
 
@@ -89,7 +90,8 @@ private let usage = """
   [--logical-panel-width 232] \
   [--max-center-error-pt 0.5] \
   [--max-circle-delta-pt 0.5] \
-  [--energy-kind reading|running|waiting|failed|completed --reference-preview <idle.png>]
+  [--energy-kind reading|running|waiting|failed|completed --reference-preview <idle.png>] \
+  [--click-kind reading|running|waiting|failed|completed --reference-preview <idle.png>]
 """
 
 private func parsePositiveDouble(_ value: String, name: String) throws -> Double {
@@ -123,6 +125,11 @@ private func parseOptions() throws -> Options {
                 throw VerificationError.usage("未知球体状态：\(value)")
             }
             options.energyKind = value
+        case "--click-kind":
+            guard ["reading", "running", "waiting", "failed", "completed"].contains(value) else {
+                throw VerificationError.usage("未知点击球体：\(value)")
+            }
+            options.clickKind = value
         case "--reference-preview":
             options.referencePreviewPath = value
         case "--logical-panel-width":
@@ -499,6 +506,102 @@ private func verifyEnergyCenter(
     }
 }
 
+private func verifyClickFeedback(in image: PixelImage, reference: PixelImage,
+                                 kind: String, options: Options) throws {
+    guard image.width == reference.width, image.height == reference.height else {
+        throw VerificationError.verification("点击前后画布尺寸不同")
+    }
+    let scale = CGFloat(Double(image.width) / options.logicalPanelWidth)
+    let fraction: Double
+    switch kind {
+    case "failed": fraction = 0.15
+    case "running": fraction = 0.33
+    case "reading": fraction = 0.51
+    case "waiting": fraction = 0.69
+    default: fraction = 0.86
+    }
+    func matches(_ r: Int, _ g: Int, _ b: Int) -> Bool {
+        switch kind {
+        case "failed": return r - g > r * 2 / 5 && r - b > r * 2 / 5
+        case "running": return b - r > b * 2 / 5 && g - r > g * 2 / 5 && b > g
+        case "reading": return r - g > r * 2 / 5 && b - g > b * 3 / 10 && b * 2 > r
+        case "waiting": return r - g > r * 3 / 20 && g - b > g * 2 / 5
+        default: return g - r > g * 2 / 5 && g - b > g / 5
+        }
+    }
+    let swatches = ["failed": [255, 69, 87], "running": [41, 184, 255],
+                    "reading": [255, 97, 196], "waiting": [255, 168, 41],
+                    "completed": [61, 235, 148]]
+    for (name, rgb) in swatches {
+        for divisor in [1, 10] {
+            guard matches(rgb[0] / divisor, rgb[1] / divisor, rgb[2] / divisor) == (name == kind) else {
+                throw VerificationError.verification("点击颜色检查无法区分 \(kind) 与 \(name)")
+            }
+        }
+    }
+    let searchX = max(0, Int((fraction - 0.08) * Double(image.width)))..<min(image.width, Int((fraction + 0.08) * Double(image.width)))
+    let searchTop = Int(30 * scale)
+    let searchBottom = min(image.height, Int(72 * scale))
+    guard searchTop < searchBottom else {
+        throw VerificationError.detection("点击预览没有状态球区域")
+    }
+    let searchY = searchTop..<searchBottom
+    guard let body = matchingRegions(
+        in: reference, searchX: searchX, searchY: searchY,
+        matching: { r, g, b, a in a > 0 && matches(r, g, b) && max(r, g, b) > 150 }
+    ).max(by: { $0.points.count < $1.points.count }) else {
+        throw VerificationError.detection("没有检测到点击球体：\(kind)")
+    }
+    var changed = 0
+    var matching = 0
+    var outside = 0
+    var boundary = 0
+    var neighbor = 0
+    var neighborBodies: [PixelBounds] = []
+    for f in [0.15, 0.33, 0.51, 0.69, 0.86] where f != fraction {
+        let startX = max(0, Int((f - 0.08) * Double(image.width)))
+        let endX = min(image.width, Int((f + 0.08) * Double(image.width)))
+        let regions = matchingRegions(in: reference,
+            searchX: startX..<endX, searchY: searchY,
+            matching: { r, g, b, a in a > 0 && max(r, g, b) > 150 && max(r, g, b) - min(r, g, b) > 80 }
+        )
+        if let body = regions.max(by: { $0.points.count < $1.points.count }) {
+            neighborBodies.append(body.bounds)
+        }
+    }
+    guard neighborBodies.count == 4 else {
+        throw VerificationError.detection("没有检测到其余四个球体")
+    }
+    for y in 0..<image.height {
+        for x in 0..<image.width {
+            let p = image.rgba(x: x, y: y), original = reference.rgba(x: x, y: y)
+            guard max(abs(p.red - original.red), abs(p.green - original.green),
+                      abs(p.blue - original.blue), abs(p.alpha - original.alpha)) > 24 else { continue }
+            let distance = hypot(CGFloat(x) + 0.5 - body.bounds.center.x,
+                                 CGFloat(y) + 0.5 - body.bounds.center.y) / scale
+            if distance > 35 { outside += 1 }
+            if x == 0 || y == 0 || x == image.width - 1 || y == image.height - 1 { boundary += 1 }
+            let touchesNeighbor = neighborBodies.contains { bounds in
+                let dx = CGFloat(x) + 0.5 - bounds.center.x
+                let dy = CGFloat(y) + 0.5 - bounds.center.y
+                let radius = CGFloat(min(bounds.width, bounds.height)) / 2 - scale
+                return hypot(dx, dy) < radius
+            }
+            if touchesNeighbor { neighbor += 1 }
+            // Judge tint against the dark band, not where the halo blends with the quota bar.
+            if distance > 17, max(original.red, original.green, original.blue) <= 24 {
+                changed += 1
+                if matches(p.red, p.green, p.blue) { matching += 1 }
+            }
+        }
+    }
+    guard changed > 50, Double(matching) / Double(changed) > 0.9,
+          outside == 0, boundary == 0, neighbor == 0 else {
+        throw VerificationError.verification("click[\(kind)]: changed=\(changed) matching=\(matching) outside=\(outside) boundary=\(boundary) neighbor=\(neighbor)")
+    }
+    print("click[\(kind)]: visible=pass; same-color=\(matching)/\(changed); bounded=pass; neighbors=clean")
+}
+
 private func run() throws {
     let options = try parseOptions()
     var testPixels = [UInt8](repeating: 0, count: 8 * 8 * 4)
@@ -516,6 +619,13 @@ private func run() throws {
     }
     let asset = try loadPixelImage(at: options.assetPath!)
     let preview = try loadPixelImage(at: options.previewPath!)
+    if let kind = options.clickKind {
+        guard let path = options.referencePreviewPath else {
+            throw VerificationError.usage("点击检查需要 --reference-preview")
+        }
+        try verifyClickFeedback(in: preview, reference: loadPixelImage(at: path), kind: kind, options: options)
+        return
+    }
     if let kind = options.energyKind {
         guard let referencePath = options.referencePreviewPath else {
             throw VerificationError.usage("环绕层检查需要 --reference-preview <idle.png>")

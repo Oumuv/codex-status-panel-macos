@@ -153,6 +153,16 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
         }
         scrollOffset = CGFloat(value)
     }
+    var clickedBall: TaskProgressKind?
+    if let flag = CommandLine.arguments.firstIndex(of: "--preview-ball-click") {
+        guard CommandLine.arguments.indices.contains(flag + 1),
+              let kind = TaskProgressKind(rawValue: CommandLine.arguments[flag + 1]),
+              kind != .idle else {
+            fputs("--preview-ball-click requires reading|running|waitingForInput|failed|completed\n", stderr)
+            exit(1)
+        }
+        clickedBall = kind
+    }
     renderPreviewOnce(
         to: CommandLine.arguments[previewFlag + 1],
         collapsed: CommandLine.arguments.contains("--collapsed"),
@@ -160,7 +170,8 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
         taskMode: taskMode,
         reduceMotion: CommandLine.arguments.contains("--preview-reduce-motion"),
         hoverInteraction: CommandLine.arguments.contains("--preview-hover"),
-        scrollOffset: scrollOffset
+        scrollOffset: scrollOffset,
+        clickedBall: clickedBall
     )
 }
 
