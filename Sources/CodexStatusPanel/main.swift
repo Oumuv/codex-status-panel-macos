@@ -16,6 +16,7 @@ let cliFlags: Set<String> = [
     "--self-test-placement",
     "--self-test-menu-controls",
     "--self-test-task-progress",
+    "--self-test-task-ball-animation",
     "--self-test-authentication-fallback",
     "--self-test-usage-provider",
     "--self-test-market-data",
@@ -71,6 +72,10 @@ if CommandLine.arguments.contains("--self-test-task-progress") {
     runTaskProgressSelfTest()
 }
 
+if CommandLine.arguments.contains("--self-test-task-ball-animation") {
+    runTaskBallAnimationSelfTest()
+}
+
 if CommandLine.arguments.contains("--self-test-authentication-fallback") {
     runAuthenticationFallbackSelfTest()
 }
@@ -121,7 +126,7 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
                 rawValue: CommandLine.arguments[modeFlag + 1]
               )
         else {
-            fputs("用法：--preview-task <showcase|reading|running|waiting|completed|failed|idle>\n", stderr)
+            fputs("用法：--preview-task <showcase|reading|running|waiting|completed|failed|idle|multiple|counts>\n", stderr)
             exit(1)
         }
         taskMode = parsed
@@ -132,7 +137,9 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
         to: CommandLine.arguments[previewFlag + 1],
         collapsed: CommandLine.arguments.contains("--collapsed"),
         usageMode: usageMode,
-        taskMode: taskMode
+        taskMode: taskMode,
+        reduceMotion: CommandLine.arguments.contains("--preview-reduce-motion"),
+        hoverInteraction: CommandLine.arguments.contains("--preview-hover")
     )
 }
 

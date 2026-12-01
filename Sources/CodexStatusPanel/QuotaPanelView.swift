@@ -5,6 +5,26 @@ import AppKit
 import Foundation
 import QuartzCore
 
+enum PanelInteractionTarget: Equatable {
+    case collapse
+    case quota
+    case task(Int)
+}
+
+func quotaProgressLayout(
+    in rect: NSRect, overflowCount: Int
+) -> (track: NSRect, overflow: NSRect?) {
+    guard overflowCount > 0 else { return (rect, nil) }
+    let text = "+\(overflowCount) 项未展开" as NSString
+    let font = NSFont.systemFont(ofSize: 8, weight: .medium)
+    let labelWidth = min(rect.width, ceil(text.size(withAttributes: [.font: font]).width) + 2)
+    let label = NSRect(x: rect.maxX - labelWidth, y: rect.midY - 5.5,
+                       width: labelWidth, height: 11)
+    let track = NSRect(x: rect.minX, y: rect.minY,
+                       width: max(0, label.minX - rect.minX - 8), height: rect.height)
+    return (track, label)
+}
+
 func taskProgressRowRect(index: Int, in bodyRect: NSRect) -> NSRect {
     NSRect(
         x: bodyRect.minX + 14,
@@ -676,6 +696,10 @@ private final class CollapsedTaskAttentionView: NSView {
 private final class TaskBallImageView: NSImageView {
     private let radarSweepLayer = CAGradientLayer()
     private let radarRingMaskLayer = CAShapeLayer()
+    private let energy = TaskBallEnergyLayers()
+    private var visibleUnitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var radarVisible = false
+    private var radarAnimated = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -693,11 +717,15 @@ private final class TaskBallImageView: NSImageView {
 
     override func layout() {
         super.layout()
-        let radarFrame = bounds.insetBy(dx: -1.5, dy: -1.5)
+        let center = convertToLayer(visualCenterInView)
+        energy.layout(center: center)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        radarSweepLayer.frame = radarFrame
-        radarRingMaskLayer.frame = radarSweepLayer.bounds
+        layer?.shadowPath = CGPath(ellipseIn: convertToLayer(visualBoundsInView), transform: nil)
+        radarSweepLayer.bounds = CGRect(x: 0, y: 0, width: 34, height: 34)
+        radarSweepLayer.position = center
+        radarRingMaskLayer.bounds = radarSweepLayer.bounds
+        radarRingMaskLayer.position = CGPoint(x: 17, y: 17)
         radarRingMaskLayer.path = CGPath(
             ellipseIn: radarSweepLayer.bounds.insetBy(dx: 1.5, dy: 1.5),
             transform: nil
@@ -705,11 +733,35 @@ private final class TaskBallImageView: NSImageView {
         CATransaction.commit()
     }
 
+    func measureVisualCenter() {
+        guard let image, let rect = taskBallVisibleUnitRect(in: image) else {
+            fputs("无法测量状态球 Alpha 边界\n", stderr)
+            return
+        }
+        visibleUnitRect = rect
+        needsLayout = true
+    }
+
+    func updateEnergy(kind: TaskProgressKind, count: Int, emphasized: Bool, animated: Bool) {
+        energy.update(kind: kind, count: count, emphasized: emphasized, animated: animated)
+    }
+
+    func prepareEnergyPreviewFrame() {
+        energy.preparePreviewFrame()
+    }
+
+    var energyAnimationCount: Int { energy.animationCount }
+    var energyPresentationRotation: CGFloat? { energy.presentationRotation }
+    var energyParticlePositions: [CGPoint] { energy.particlePositions }
+
     func updateRadar(
         color: NSColor,
         visible: Bool,
         animated: Bool
     ) {
+        guard radarVisible != visible || radarAnimated != animated else { return }
+        radarVisible = visible
+        radarAnimated = animated
         radarSweepLayer.removeAllAnimations()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -745,16 +797,15 @@ private final class TaskBallImageView: NSImageView {
     func stopAnimations() {
         layer?.removeAllAnimations()
         radarSweepLayer.removeAllAnimations()
+        radarAnimated = false
+        energy.stopAnimations()
     }
 
     func completedBallVisualCenter(
         convertedTo targetView: NSView
     ) -> CGPoint? {
-        guard let superview else { return nil }
-        return superview.convert(
-            taskCompletedBallVisualCenter(in: frame),
-            to: targetView
-        )
+        guard superview != nil else { return nil }
+        return convert(visualCenterInView, to: targetView)
     }
 
     func completedBallPinnedTransforms(
@@ -762,7 +813,7 @@ private final class TaskBallImageView: NSImageView {
     ) -> [CATransform3D]? {
         guard let layer else { return nil }
         let bounds = layer.bounds
-        let visualCenter = completedBallVisualCenter(in: layer)
+        let visualCenter = convertToLayer(visualCenterInView)
         let layerAnchor = CGPoint(
             x: bounds.minX + bounds.width * layer.anchorPoint.x,
             y: bounds.minY + bounds.height * layer.anchorPoint.y
@@ -779,14 +830,20 @@ private final class TaskBallImageView: NSImageView {
         }
     }
 
-    private func completedBallVisualCenter(in layer: CALayer) -> CGPoint {
-        let bounds = layer.bounds
-        let unitPoint = taskCompletedBallVisualCenterUnitPoint(
-            isGeometryFlipped: layer.isGeometryFlipped
-        )
-        return CGPoint(
-            x: bounds.minX + bounds.width * unitPoint.x,
-            y: bounds.minY + bounds.height * unitPoint.y
+    private var visualCenterInView: CGPoint {
+        CGPoint(x: visualBoundsInView.midX, y: visualBoundsInView.midY)
+    }
+
+    private var visualBoundsInView: CGRect {
+        let imageSize = image?.size ?? bounds.size
+        let scale = min(bounds.width / max(1, imageSize.width),
+                        bounds.height / max(1, imageSize.height))
+        let unitY = isFlipped ? visibleUnitRect.minY : 1 - visibleUnitRect.maxY
+        return CGRect(
+            x: bounds.midX + (visibleUnitRect.minX - 0.5) * imageSize.width * scale,
+            y: bounds.midY + (unitY - 0.5) * imageSize.height * scale,
+            width: visibleUnitRect.width * imageSize.width * scale,
+            height: visibleUnitRect.height * imageSize.height * scale
         )
     }
 
@@ -810,6 +867,7 @@ private final class TaskBallImageView: NSImageView {
             "colors": NSNull(),
         ]
         layer?.addSublayer(radarSweepLayer)
+        layer?.addSublayer(energy.root)
     }
 }
 
@@ -1145,6 +1203,9 @@ final class QuotaPanelView: NSView {
         wantsLayer = true
         canDrawSubviewsIntoLayer = false
         layerContentsRedrawPolicy = .onSetNeedsDisplay
+        interactionHoverLayer.opacity = 0
+        interactionHoverLayer.lineWidth = 0.6
+        layer?.addSublayer(interactionHoverLayer)
         configureTaskAttentionViews()
     }
 
@@ -1234,8 +1295,13 @@ final class QuotaPanelView: NSView {
     var onCycleRateLimit: (() -> Void)?
     var onOpenTask: ((TaskProgressItem) -> Void)?
     var onWindowDragCompleted: (() -> Void)?
-    private var hideButtonTrackingArea: NSTrackingArea?
-    private var isHideButtonHovered = false
+    private var interactionTrackingArea: NSTrackingArea?
+    private let interactionHoverLayer = CAShapeLayer()
+    private(set) var hoveredInteraction: PanelInteractionTarget?
+    private var interactionHoverPoint: NSPoint?
+    private var interactionHoverRect = CGRect.zero
+    private var interactionHoverKind: TaskProgressKind?
+    private var isHideButtonHovered: Bool { hoveredInteraction == .collapse }
     private var taskBallViews: [TaskProgressKind: TaskBallImageView] = [:]
     private let taskCompletionCelebrationView = TaskCompletionCelebrationView(
         frame: .zero
@@ -1245,9 +1311,16 @@ final class QuotaPanelView: NSView {
     private var attentionItems = TaskProgressSnapshot.reading.items
     private var pendingAttentionEvents: [TaskAttentionEvent] = []
     private var taskAnimationsEnabled = false
-    private var lastBallAnimationKind: TaskProgressKind?
+    private var lastBallActivity: TaskBallActivity?
     private var lastBallAnimationsEnabled = false
     private var windowVisibilityObservers: [NSObjectProtocol] = []
+    private var accessibilityObserver: NSObjectProtocol?
+    private var celebrationLifetime = TaskCelebrationLifetime()
+    private var celebrationStopWorkItem: DispatchWorkItem?
+
+    private var ballActivity: TaskBallActivity {
+        TaskBallActivity(items: attentionItems, visibleCount: taskProgress.items.count)
+    }
 
     private static let taskBallSpecifications: [(
         kind: TaskProgressKind,
@@ -1308,6 +1381,9 @@ final class QuotaPanelView: NSView {
         windowVisibilityObservers.forEach {
             NotificationCenter.default.removeObserver($0)
         }
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -1318,6 +1394,7 @@ final class QuotaPanelView: NSView {
         }
         windowVisibilityObservers.removeAll()
         if let window {
+            window.acceptsMouseMovedEvents = true
             let center = NotificationCenter.default
             windowVisibilityObservers.append(center.addObserver(
                 forName: NSWindow.didChangeOcclusionStateNotification,
@@ -1349,8 +1426,34 @@ final class QuotaPanelView: NSView {
         updateTaskAnimationState()
     }
 
-    func prepareTaskEffectPreviewFrame() {
+    var taskBallAnimationCounts: [TaskProgressKind: Int] {
+        taskBallViews.mapValues(\.energyAnimationCount)
+    }
+
+    var taskBallPresentationRotations: [TaskProgressKind: CGFloat] {
+        taskBallViews.compactMapValues(\.energyPresentationRotation)
+    }
+
+    var taskBallParticlePositions: [TaskProgressKind: [CGPoint]] {
+        taskBallViews.mapValues(\.energyParticlePositions)
+    }
+
+    var isTaskCelebrationActive: Bool {
+        celebrationLifetime.isActive(at: CACurrentMediaTime())
+    }
+
+    func prepareTaskEffectPreviewFrame(reduceMotion: Bool = false) {
         taskRowAttentionViews.values.forEach { $0.preparePreviewFrame() }
+        if reduceMotion {
+            taskCompletionCelebrationView.setReducedMotionHaloVisible(
+                !isCollapsed && usesLayeredTaskBalls
+                    && ballActivity.counts[.completed, default: 0] > 0
+            )
+            return
+        }
+        if !isCollapsed {
+            taskBallViews.values.forEach { $0.prepareEnergyPreviewFrame() }
+        }
         let showsCompletionCelebration = dominantTaskProgressKind(
             in: attentionItems
         ) == .completed && usesLayeredTaskBalls && !isCollapsed
@@ -1384,6 +1487,9 @@ final class QuotaPanelView: NSView {
     override func layout() {
         super.layout()
         layoutTaskAttentionViews()
+        if interactionHoverPoint != nil {
+            updateInteractionHover(at: interactionHoverPoint, animated: false)
+        }
     }
 
     private var usesLayeredTaskBalls: Bool {
@@ -1404,11 +1510,19 @@ final class QuotaPanelView: NSView {
     }
 
     private func configureTaskAttentionViews() {
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateTaskAnimationState()
+        }
         addSubview(taskCompletionCelebrationView)
         for specification in Self.taskBallSpecifications {
             guard let image = taskIcon(named: specification.assetName) else { continue }
             let imageView = TaskBallImageView(frame: .zero)
             imageView.image = image
+            imageView.measureVisualCenter()
             imageView.imageAlignment = .alignCenter
             imageView.imageScaling = .scaleProportionallyUpOrDown
             imageView.imageFrameStyle = .none
@@ -1520,17 +1634,24 @@ final class QuotaPanelView: NSView {
 
     private func updateTaskAnimationState() {
         let animationsEnabled = canAnimateTaskEffects
-        let dominantKind = dominantTaskProgressKind(in: attentionItems)
+        if isCollapsed || !taskAnimationsEnabled || window?.isVisible != true
+            || window?.occlusionState.contains(.visible) != true {
+            updateInteractionHover(at: nil, animated: false)
+        } else {
+            updateInteractionHover(at: interactionHoverPoint, animated: animationsEnabled)
+            if !animationsEnabled { interactionHoverLayer.removeAllAnimations() }
+        }
+        let dominantKind = ballActivity.dominantKind
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let showsReducedMotionCompletionHalo = !animationsEnabled
             && !isCollapsed
             && usesLayeredTaskBalls
-            && dominantKind == .completed
+            && ballActivity.counts[.completed, default: 0] > 0
             && reduceMotion
         let retainsAnimatedCompletionCelebration = animationsEnabled
             && !isCollapsed
             && usesLayeredTaskBalls
-            && dominantKind == .completed
+            && ballActivity.counts[.completed, default: 0] > 0
 
         syncTaskAttentionRowViews()
         collapsedTaskAttentionView.update(
@@ -1539,19 +1660,15 @@ final class QuotaPanelView: NSView {
         )
         collapsedTaskAttentionView.isHidden = !isCollapsed || dominantKind == .idle
         updateTaskBallPresentation(
-            dominantKind: dominantKind,
             animationsEnabled: animationsEnabled && !isCollapsed
         )
 
+        if !retainsAnimatedCompletionCelebration {
+            stopCompletionCelebration()
+        }
         taskCompletionCelebrationView.setReducedMotionHaloVisible(
             showsReducedMotionCompletionHalo
         )
-
-        if !retainsAnimatedCompletionCelebration
-            && !showsReducedMotionCompletionHalo
-        {
-            taskCompletionCelebrationView.stopAnimations()
-        }
 
         guard animationsEnabled else {
             for imageView in taskBallViews.values {
@@ -1561,24 +1678,30 @@ final class QuotaPanelView: NSView {
                 rowView.stopAnimations()
             }
             collapsedTaskAttentionView.stopAnimations()
-            if reduceMotion {
-                pendingAttentionEvents.removeAll(keepingCapacity: true)
-            }
+            pendingAttentionEvents.removeAll(keepingCapacity: true)
             return
         }
-        playPendingAttentionEvents(dominantKind: dominantKind)
+        if isCollapsed {
+            pendingAttentionEvents.removeAll(keepingCapacity: true)
+        } else {
+            playPendingAttentionEvents()
+        }
     }
 
     private func updateTaskBallPresentation(
-        dominantKind: TaskProgressKind,
         animationsEnabled: Bool
     ) {
+        let activity = ballActivity
+        let dominantKind = activity.dominantKind
         let shouldAnimate = animationsEnabled && usesLayeredTaskBalls
-        guard lastBallAnimationKind != dominantKind
+        guard lastBallActivity != activity
                 || lastBallAnimationsEnabled != shouldAnimate
         else { return }
 
-        lastBallAnimationKind = dominantKind
+        if lastBallActivity?.overflowCount != activity.overflowCount {
+            needsDisplay = true
+        }
+        lastBallActivity = activity
         lastBallAnimationsEnabled = shouldAnimate
         let emphasizesUrgency = dominantKind == .waitingForInput
             || dominantKind == .failed
@@ -1587,43 +1710,47 @@ final class QuotaPanelView: NSView {
             guard let imageView = taskBallViews[specification.kind],
                   let imageLayer = imageView.layer
             else { continue }
-            if shouldAnimate {
-                imageLayer.removeAnimation(forKey: "ambient")
-            } else {
-                imageView.stopAnimations()
-            }
-            imageLayer.shadowColor = taskAttentionColor(for: dominantKind).cgColor
+            let count = activity.counts[specification.kind, default: 0]
+            let active = count > 0
+            if !shouldAnimate || !active { imageView.stopAnimations() }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.shadowColor = taskBallAccentColor(for: specification.kind).cgColor
             imageLayer.shadowOffset = .zero
-            imageLayer.shadowRadius = specification.kind == dominantKind ? 5 : 0
-            imageLayer.shadowOpacity = specification.kind == dominantKind
-                && dominantKind != .idle ? 0.38 : 0
+            imageLayer.shadowRadius = active ? 4 : 0
+            imageLayer.shadowOpacity = active ? 0.30 : 0
             imageView.alphaValue = emphasizesUrgency
-                && specification.kind != dominantKind ? 0.66 : 1
+                && !active ? 0.62 : 1
+            CATransaction.commit()
+            imageView.updateEnergy(kind: specification.kind, count: count,
+                                   emphasized: specification.kind == dominantKind,
+                                   animated: shouldAnimate)
             imageView.updateRadar(
                 color: taskAttentionColor(for: .waitingForInput),
                 visible: specification.kind == .waitingForInput
-                    && dominantKind == .waitingForInput,
+                    && active,
                 animated: shouldAnimate
             )
+            if active && shouldAnimate && imageLayer.animation(forKey: "ambient") == nil {
+                addTaskBallAmbientAnimation(kind: specification.kind, to: imageLayer)
+            }
         }
+    }
 
-        guard shouldAnimate,
-              let activeLayer = taskBallViews[dominantKind]?.layer
-        else { return }
-
+    private func addTaskBallAmbientAnimation(kind: TaskProgressKind, to activeLayer: CALayer) {
         let animation: CAKeyframeAnimation
-        switch dominantKind {
+        switch kind {
         case .reading:
             animation = Self.repeatingAnimation(
                 keyPath: "opacity",
-                values: [0.72, 1, 0.72],
+                values: [0.82, 1, 0.82],
                 keyTimes: [0, 0.5, 1],
-                duration: 2.4
+                duration: taskBallEffectProfile(for: kind).breathDuration
             )
         case .running:
             animation = Self.repeatingAnimation(
                 keyPath: "transform.translation.y",
-                values: [0, -1.6, 0],
+                values: [0, -1.8, 0],
                 keyTimes: [0, 0.5, 1],
                 duration: 2.2
             )
@@ -1642,28 +1769,20 @@ final class QuotaPanelView: NSView {
         activeLayer.add(animation, forKey: "ambient")
     }
 
-    private func playPendingAttentionEvents(dominantKind: TaskProgressKind) {
+    private func playPendingAttentionEvents() {
         guard !pendingAttentionEvents.isEmpty else { return }
         let events = pendingAttentionEvents
         pendingAttentionEvents.removeAll(keepingCapacity: true)
+        layoutSubtreeIfNeeded()
 
         for event in events {
             taskRowAttentionViews[event.taskID]?.playEntrance(for: event.kind)
         }
 
-        guard !isCollapsed,
-              let dominantEvent = events.max(by: {
-                  taskAttentionPriority($0.kind) < taskAttentionPriority($1.kind)
-              })
-        else { return }
-
-        if (dominantKind == .failed || dominantKind == .waitingForInput),
-           taskAttentionPriority(dominantKind)
-            > taskAttentionPriority(dominantEvent.kind)
-        {
-            return
+        for kind in Set(events.map(\.kind)) {
+            guard ballActivity.counts[kind, default: 0] > 0 else { continue }
+            playTaskBallEntrance(for: kind)
         }
-        playTaskBallEntrance(for: dominantEvent.kind)
     }
 
     private func playTaskBallEntrance(for kind: TaskProgressKind) {
@@ -1677,9 +1796,11 @@ final class QuotaPanelView: NSView {
             activeView.playRadarPing()
         case .completed:
             let startTime = CACurrentMediaTime()
+            guard celebrationLifetime.start(at: startTime) else { return }
             guard let transformValues = activeView.completedBallPinnedTransforms(
                 scales: taskCompletedBallScaleValues
             ) else {
+                celebrationLifetime.stop()
                 fputs("无法计算完成球缩放中心补偿\n", stderr)
                 return
             }
@@ -1691,6 +1812,15 @@ final class QuotaPanelView: NSView {
             entrance.beginTime = startTime
             activeLayer.add(entrance, forKey: "entrance")
             taskCompletionCelebrationView.play(startTime: startTime)
+            celebrationStopWorkItem?.cancel()
+            let stop = DispatchWorkItem { [weak self] in
+                self?.stopCompletionCelebration()
+            }
+            celebrationStopWorkItem = stop
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + taskCompletionCelebrationProfile.totalDuration,
+                execute: stop
+            )
             for (index, kind) in taskCompletionWaveOrder.enumerated() {
                 guard let imageLayer = taskBallViews[kind]?.layer else {
                     continue
@@ -1704,6 +1834,7 @@ final class QuotaPanelView: NSView {
                         * taskCompletionCelebrationProfile.waveStagger
                 )
                 wave.beginTime = startTime
+                wave.isAdditive = true
                 imageLayer.add(wave, forKey: "completionWave")
             }
         case .failed:
@@ -1718,16 +1849,28 @@ final class QuotaPanelView: NSView {
         }
     }
 
+    private func stopCompletionCelebration() {
+        celebrationStopWorkItem?.cancel()
+        celebrationStopWorkItem = nil
+        celebrationLifetime.stop()
+        taskCompletionCelebrationView.stopAnimations()
+        taskBallViews[.completed]?.layer?.removeAnimation(forKey: "entrance")
+        for imageView in taskBallViews.values {
+            imageView.layer?.removeAnimation(forKey: "completionWave")
+        }
+    }
+
     private func stopAllTaskAnimations() {
+        updateInteractionHover(at: nil, animated: false)
         for imageView in taskBallViews.values {
             imageView.stopAnimations()
         }
         for rowView in taskRowAttentionViews.values {
             rowView.stopAnimations()
         }
-        taskCompletionCelebrationView.stopAnimations()
+        stopCompletionCelebration()
         collapsedTaskAttentionView.stopAnimations()
-        lastBallAnimationKind = nil
+        lastBallActivity = nil
         lastBallAnimationsEnabled = false
     }
 
@@ -1914,6 +2057,19 @@ final class QuotaPanelView: NSView {
 
         let contentX = bodyRect.minX + 14
         let contentWidth = bodyRect.width - 28
+        let quotaLayout = quotaProgressLayout(
+            in: NSRect(x: contentX, y: bodyRect.minY + 65, width: contentWidth, height: 4),
+            overflowCount: ballActivity.overflowCount
+        )
+        if let overflowRect = quotaLayout.overflow {
+            drawText(
+                "+\(ballActivity.overflowCount) 项未展开",
+                in: overflowRect,
+                font: .systemFont(ofSize: 8, weight: .medium),
+                color: NSColor.white.withAlphaComponent(0.72),
+                alignment: .right
+            )
+        }
         let hideButton = hideButtonRect(in: bodyRect)
         let hideButtonPath = NSBezierPath(roundedRect: hideButton, xRadius: 8, yRadius: 8)
         NSColor.white.withAlphaComponent(isHideButtonHovered ? 0.20 : 0.11).setFill()
@@ -2056,57 +2212,137 @@ final class QuotaPanelView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hideButtonTrackingArea {
-            removeTrackingArea(hideButtonTrackingArea)
+        if let interactionTrackingArea {
+            removeTrackingArea(interactionTrackingArea)
         }
         guard !isCollapsed else {
-            hideButtonTrackingArea = nil
+            interactionTrackingArea = nil
+            updateInteractionHover(at: nil, animated: false)
             return
         }
         let trackingArea = NSTrackingArea(
-            rect: hideButtonRect(in: panelBodyRect()),
-            options: [.mouseEnteredAndExited, .activeAlways],
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
         addTrackingArea(trackingArea)
-        hideButtonTrackingArea = trackingArea
+        interactionTrackingArea = trackingArea
     }
 
     override func mouseEntered(with event: NSEvent) {
-        isHideButtonHovered = true
-        needsDisplay = true
+        updateInteractionHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateInteractionHover(at: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseExited(with event: NSEvent) {
-        isHideButtonHovered = false
-        needsDisplay = true
+        updateInteractionHover(at: nil)
+    }
+
+    func interactionTarget(at point: NSPoint) -> PanelInteractionTarget? {
+        guard !isCollapsed else { return nil }
+        let bodyRect = panelBodyRect()
+        if panelConfig.widgets.codexQuota,
+           quotaPresentation?.hasSwitchableRateLimits == true,
+           quotaValueRect(in: bodyRect).contains(point)
+        {
+            return .quota
+        }
+        if hideButtonRect(in: bodyRect).contains(point) { return .collapse }
+        if let index = taskProgressItemIndex(at: point, taskCount: taskProgress.items.count,
+                                             in: bodyRect),
+           taskProgress.items[index].target != nil {
+            return .task(index)
+        }
+        return nil
+    }
+
+    var interactionAnimationCount: Int { interactionHoverLayer.animationKeys()?.count ?? 0 }
+
+    func updateInteractionHover(at point: NSPoint?, animated: Bool = true) {
+        interactionHoverPoint = point
+        let target = point.flatMap { interactionTarget(at: $0) }
+        let bodyRect = panelBodyRect()
+        let rect: CGRect
+        let kind: TaskProgressKind?
+        switch target {
+        case .collapse:
+            rect = hideButtonRect(in: bodyRect)
+            kind = nil
+        case .quota:
+            rect = quotaValueRect(in: bodyRect).insetBy(dx: -3, dy: -2)
+            kind = nil
+        case .task(let index):
+            rect = taskProgressRowRect(index: index, in: bodyRect).insetBy(dx: -4, dy: 1)
+            kind = taskProgress.items[index].kind
+        case nil:
+            rect = interactionHoverRect
+            kind = nil
+        }
+        guard target != hoveredInteraction || rect != interactionHoverRect
+            || kind != interactionHoverKind else {
+            if !animated { interactionHoverLayer.removeAllAnimations() }
+            return
+        }
+        let previousOpacity = interactionHoverLayer.presentation()?.opacity ?? interactionHoverLayer.opacity
+        let previousPosition = interactionHoverLayer.presentation()?.position ?? interactionHoverLayer.position
+        let movesBetweenRows: Bool
+        if case .task = hoveredInteraction, case .task = target { movesBetweenRows = true }
+        else { movesBetweenRows = false }
+        let redrawButton = hoveredInteraction == .collapse || target == .collapse
+        hoveredInteraction = target
+        interactionHoverRect = rect
+        interactionHoverKind = kind
+        let color = kind.map(taskBallAccentColor) ?? .white
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        interactionHoverLayer.bounds = CGRect(origin: .zero, size: rect.size)
+        interactionHoverLayer.position = convertToLayer(CGPoint(x: rect.midX, y: rect.midY))
+        interactionHoverLayer.path = CGPath(roundedRect: interactionHoverLayer.bounds,
+                                           cornerWidth: 4, cornerHeight: 4, transform: nil)
+        interactionHoverLayer.fillColor = color.withAlphaComponent(0.08).cgColor
+        interactionHoverLayer.strokeColor = color.withAlphaComponent(0.30).cgColor
+        interactionHoverLayer.opacity = target == nil || target == .collapse ? 0 : 1
+        CATransaction.commit()
+        interactionHoverLayer.removeAllAnimations()
+        if animated && canAnimateTaskEffects {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = previousOpacity
+            fade.toValue = interactionHoverLayer.opacity
+            fade.duration = 0.14
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            interactionHoverLayer.add(fade, forKey: "hoverFade")
+            if movesBetweenRows {
+                let move = CABasicAnimation(keyPath: "position")
+                move.fromValue = NSValue(point: previousPosition)
+                move.toValue = NSValue(point: interactionHoverLayer.position)
+                move.duration = 0.14
+                move.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                interactionHoverLayer.add(move, forKey: "hoverMove")
+            }
+        }
+        if redrawButton { needsDisplay = true }
     }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        let bodyRect = panelBodyRect()
-        if !isCollapsed,
-           panelConfig.widgets.codexQuota,
-           quotaPresentation?.hasSwitchableRateLimits == true,
-           quotaValueRect(in: bodyRect).contains(point)
-        {
-            onCycleRateLimit?()
-            return
-        }
-        if !isCollapsed, hideButtonRect(in: bodyRect).contains(point) {
-            onToggleCollapsed?()
-            return
-        }
-        if !isCollapsed,
-           let index = taskProgressItemIndex(
-               at: point,
-               taskCount: taskProgress.items.count,
-               in: bodyRect
-           ),
-           taskProgress.items[index].target != nil
-        {
-            onOpenTask?(taskProgress.items[index])
+        if let target = interactionTarget(at: point) {
+            updateInteractionHover(at: point)
+            if canAnimateTaskEffects && target != .collapse {
+                let pulse = CAKeyframeAnimation(keyPath: "opacity")
+                pulse.values = [1, 0.35, 1]
+                pulse.keyTimes = [0, 0.35, 1]
+                pulse.duration = 0.22
+                interactionHoverLayer.add(pulse, forKey: "interactionPulse")
+            }
+            switch target {
+            case .quota: onCycleRateLimit?()
+            case .collapse: onToggleCollapsed?()
+            case .task(let index): onOpenTask?(taskProgress.items[index])
+            }
             return
         }
 
@@ -2266,12 +2502,10 @@ final class QuotaPanelView: NSView {
 
         if let rawPercent = presentation.progressPercent {
             let percent = max(0, min(100, rawPercent))
-            let trackRect = NSRect(
-                x: x,
-                y: top + 55,
-                width: width,
-                height: 4
-            )
+            let trackRect = quotaProgressLayout(
+                in: NSRect(x: x, y: top + 55, width: width, height: 4),
+                overflowCount: ballActivity.overflowCount
+            ).track
             let track = NSBezierPath(
                 roundedRect: trackRect,
                 xRadius: 2,
@@ -2281,7 +2515,7 @@ final class QuotaPanelView: NSView {
             track.fill()
 
             let fillWidth = percent == 0
-                ? 0 : max(3, width * CGFloat(percent) / 100)
+                ? 0 : min(trackRect.width, max(3, trackRect.width * CGFloat(percent) / 100))
             if fillWidth > 0 {
                 let fill = NSBezierPath(
                     roundedRect: NSRect(

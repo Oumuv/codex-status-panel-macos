@@ -150,24 +150,25 @@ struct TaskProgressSnapshot: Equatable {
     static func displaying(_ sourceItems: [TaskProgressItem]) -> TaskProgressSnapshot {
         guard !sourceItems.isEmpty else { return .idle }
 
-        // Codex 的周期任务每次运行都会新建线程；紧凑面板无法区分同名线程，
-        // 因此只保留排序后优先级最高、时间最新的那一条。
+        let deduplicated = uniqueItems(sourceItems)
+        guard !deduplicated.isEmpty else { return .idle }
+        return TaskProgressSnapshot(items: Array(
+            deduplicated.prefix(maximumVisibleTaskRows)
+        ))
+    }
+
+    static func uniqueItems(_ sourceItems: [TaskProgressItem]) -> [TaskProgressItem] {
         var seenItems = Set<String>()
-        let deduplicated = sourceItems.filter { item in
+        return sourceItems.filter { item in
             let normalizedTitle = item.title
                 .components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
                 .lowercased()
-            let key = item.taskID.map {
-                "\(item.source.rawValue):id:\($0.lowercased())"
-            } ?? "\(item.source.rawValue):title:\(normalizedTitle)"
+            let key = taskAttentionIdentifier(for: item)
+                ?? "\(item.source.rawValue):title:\(normalizedTitle)"
             return seenItems.insert(key).inserted
         }
-        guard !deduplicated.isEmpty else { return .idle }
-        return TaskProgressSnapshot(items: Array(
-            deduplicated.prefix(maximumVisibleTaskRows)
-        ))
     }
 }
 

@@ -6,6 +6,7 @@ import CoreGraphics
 import Darwin
 import Dispatch
 import Foundation
+import QuartzCore
 
 func printQuotaOnce() -> Never {
     // CLI 需要打印一次结果后退出；信号量把异步客户端桥接成有超时的同步等待。
@@ -1918,6 +1919,198 @@ func runTaskProgressSelfTest() -> Never {
         exit(1)
     }
 
+    let concurrentItems: [TaskProgressItem] = [
+        attentionItem(id: "parallel-running", title: "执行", kind: .running),
+        attentionItem(id: "parallel-waiting", title: "待确认", kind: .waitingForInput),
+        attentionItem(id: "parallel-completed", title: "完成", kind: .completed),
+        attentionFailed,
+    ]
+    let activity = TaskBallActivity(items: concurrentItems, visibleCount: 4)
+    let sameStateItems = (0..<7).map {
+        attentionItem(id: "parallel-\($0)", title: "同名任务", kind: .running)
+    }
+    let sameState = TaskBallActivity(items: sameStateItems + [sameStateItems[0]], visibleCount: 5)
+    var lifetime = TaskCelebrationLifetime()
+    let began = lifetime.start(at: 100)
+    let restarted = lifetime.start(at: 105)
+    let lifetimeChecks = [began, !restarted, lifetime.deadline == 110,
+                          lifetime.isActive(at: 109.99), !lifetime.isActive(at: 110)]
+    lifetime.stop()
+    let energy = TaskBallEnergyLayers()
+    energy.layout(center: CGPoint(x: 20, y: 20))
+    energy.update(kind: .running, count: 3, emphasized: true, animated: true)
+    let energyRuns = energy.animationCount == 16 && energy.particlePositions.count == 12
+    energy.update(kind: .running, count: 4, emphasized: true, animated: true)
+    let energyDoesNotStack = energy.animationCount == 16
+    energy.update(kind: .running, count: 4, emphasized: true, animated: false)
+    let energyReducesMotion = energy.animationCount == 0 && energy.root.opacity > 0
+        && energy.particlePositions.isEmpty
+    energy.update(kind: .running, count: 0, emphasized: false, animated: true)
+    let energyStops = energy.animationCount == 0 && energy.root.opacity == 0
+    let allBallKinds: [TaskProgressKind] = [.failed, .running, .reading, .waitingForInput, .completed]
+    let particleChecks = allBallKinds.map { kind -> Bool in
+        energy.update(kind: kind, count: 1, emphasized: true, animated: true)
+        let expectedCount = kind == .completed ? 0 : 12
+        let running = energy.particlePositions.count == expectedCount
+            && energy.animationCount == (kind == .failed ? 5 : 4) + expectedCount
+        let geometry = (0..<12).allSatisfy { index in
+            (0...16).allSatisfy { step in
+                let position = taskBallParticlePosition(for: kind, index: index,
+                                                        progress: CGFloat(step) / 16)
+                return hypot(position.x - 21, position.y - 21) <= 19.001
+            }
+        }
+        energy.preparePreviewFrame()
+        let preview = energy.animationCount == 0
+            && energy.particlePositions.count == expectedCount
+        let layoutCenter = CGPoint(x: 20, y: 20)
+        let stableLayout = (0..<3).allSatisfy { _ in
+            energy.layout(center: layoutCenter)
+            return energy.root.position == layoutCenter
+                && (energy.root.sublayers ?? []).prefix(5).allSatisfy {
+                    let center = $0.convert(CGPoint(x: 21, y: 21), to: energy.root)
+                    return $0.bounds == CGRect(x: 0, y: 0, width: 42, height: 42)
+                        && hypot(center.x - 21, center.y - 21) < 0.001
+                }
+        }
+        energy.stopAnimations()
+        let stopped = energy.animationCount == 0 && energy.particlePositions.isEmpty
+        energy.update(kind: kind, count: 1, emphasized: true, animated: false)
+        return running && geometry && preview && stableLayout && stopped
+            && energy.particlePositions.isEmpty
+    }
+    energy.update(kind: .running, count: 1, emphasized: true, animated: true)
+    let particleLayers = energy.root.sublayers?.first { $0.sublayers?.count == 12 }?.sublayers ?? []
+    let fixedParticleLayers = particleLayers.count == 12 && particleLayers.allSatisfy {
+        ($0 as? CAGradientLayer)?.colors?.count == 3 && $0.shadowPath != nil
+    }
+    let originalShadowPath = particleLayers.first?.shadowPath
+    for count in 1...1000 {
+        energy.update(kind: .running, count: count % 9 + 1, emphasized: true, animated: true)
+    }
+    let boundedAnimations = energy.animationCount == 16
+        && energy.root.sublayers?.count == 6
+        && originalShadowPath === particleLayers.first?.shadowPath
+        && particleLayers.elementsEqual(energy.root.sublayers?.first {
+            $0.sublayers?.count == 12
+        }?.sublayers ?? [], by: { $0 === $1 })
+    energy.stopAnimations()
+    let countBadgeChecks = [0, 1, 2, 9, 10, 999, 2].allSatisfy { count -> Bool in
+        energy.update(kind: .running, count: count, emphasized: true, animated: false)
+        energy.layout(center: CGPoint(x: 20, y: 20))
+        guard let badge = energy.root.sublayers?.last,
+              let label = badge.sublayers?.first as? CATextLayer else { return false }
+        return badge.isHidden == (count < 2)
+            && badge.bounds.size == CGSize(width: count > 9 ? 16 : 11, height: 11)
+            && badge.position == CGPoint(x: 33, y: 33)
+            && label.string as? String == (count > 9 ? "9+" : String(count))
+            && badge.bounds.contains(label.frame)
+            && energy.animationCount == 0
+    }
+    let energyChecks = [
+        activity.counts.count == 4 && activity.dominantKind == .failed,
+        activity.counts.values.allSatisfy { $0 == 1 },
+        sameState.counts[.running] == 7 && sameState.overflowCount == 2,
+        TaskProgressSnapshot.displaying(sameStateItems).items.count == 5,
+        TaskBallActivity(items: [], visibleCount: 0).counts.isEmpty,
+        lifetimeChecks.allSatisfy { $0 } && lifetime.deadline == nil,
+        energyRuns, energyDoesNotStack, energyReducesMotion, energyStops,
+        particleChecks.allSatisfy { $0 },
+        fixedParticleLayers && boundedAnimations,
+        countBadgeChecks,
+        allBallKinds.allSatisfy { taskBallEffectProfile(for: $0).orbitDuration >= 2.8 },
+        zip(allBallKinds, ["01-red.png", "02-blue.png", "03-pink.png", "04-orange.png", "05-green.png"]).allSatisfy {
+            guard let url = Bundle.main.resourceURL?.appendingPathComponent($1),
+                  let image = NSImage(contentsOf: url),
+                  let center = taskBallVisualCenterUnitPoint(in: image) else { return false }
+            if $0 == .completed {
+                return abs(center.x - flippedVisualCenterUnitPoint.x) < 0.0001
+                    && abs(center.y - flippedVisualCenterUnitPoint.y) < 0.0001
+            }
+            return center.x > 0 && center.x < 1 && center.y > 0 && center.y < 1
+        },
+    ]
+    guard energyChecks.allSatisfy({ $0 }) else {
+        fputs("task ball energy checks failed: \(energyChecks.enumerated().filter { !$0.element }.map(\.offset))\n", stderr)
+        exit(1)
+    }
+
+    let hoverView = QuotaPanelView(frame: CGRect(x: 0, y: 0, width: 232, height: 260))
+    hoverView.pointerSide = .bottom
+    hoverView.applyTaskProgress(TaskProgressReadResult(
+        allItems: [attentionRunning, attentionFailed],
+        snapshot: .displaying([attentionRunning, attentionFailed])
+    ))
+    hoverView.layoutSubtreeIfNeeded()
+    let hoverBody = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
+                           width: 232 - panelHorizontalCanvasInset * 2,
+                           height: 260 - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
+    let firstRow = taskProgressRowRect(index: 0, in: hoverBody)
+    let hoverPoint = CGPoint(x: firstRow.midX, y: firstRow.midY)
+    hoverView.updateInteractionHover(at: hoverPoint, animated: false)
+    let hoverLayerCount = hoverView.layer?.sublayers?.count
+    var hoverRepaintRequests = 0
+    let hoverRepaintObservation = hoverView.observe(\.needsDisplay, options: []) { _, _ in
+        hoverRepaintRequests += 1
+    }
+    for index in 0..<1000 {
+        hoverView.updateInteractionHover(
+            at: CGPoint(x: hoverPoint.x + CGFloat(index % 5), y: hoverPoint.y), animated: false
+        )
+    }
+    let repeatedHoverIsBounded = hoverView.layer?.sublayers?.count == hoverLayerCount
+        && hoverRepaintRequests == 0 && hoverView.interactionAnimationCount == 0
+    hoverRepaintObservation.invalidate()
+    let interactionChecks = [
+        hoverView.interactionTarget(at: hoverPoint) == .task(0),
+        hoverView.hoveredInteraction == .task(0),
+        hoverView.interactionTarget(at: CGPoint(x: hoverBody.maxX - 29, y: hoverBody.minY + 16)) == .collapse,
+        hoverView.interactionTarget(at: .zero) == nil,
+        repeatedHoverIsBounded,
+    ]
+    hoverView.isCollapsed = true
+    guard interactionChecks.allSatisfy({ $0 }), hoverView.hoveredInteraction == nil,
+          hoverView.interactionAnimationCount == 0,
+          hoverView.interactionTarget(at: hoverPoint) == nil else {
+        fputs("interaction feedback self-test failed\n", stderr)
+        exit(1)
+    }
+
+    let fullQuotaTrack = NSRect(x: 21, y: 69, width: 186, height: 4)
+    let overflowLayoutChecks = [0, 1, 2, 99, 9999].allSatisfy { count -> Bool in
+        let layout = quotaProgressLayout(in: fullQuotaTrack, overflowCount: count)
+        guard count > 0 else { return layout.track == fullQuotaTrack && layout.overflow == nil }
+        guard let label = layout.overflow else { return false }
+        let textWidth = ("+\(count) 项未展开" as NSString).size(withAttributes: [
+            .font: NSFont.systemFont(ofSize: 8, weight: .medium),
+        ]).width
+        return label.width >= textWidth && label.maxX == fullQuotaTrack.maxX
+            && label.midY == fullQuotaTrack.midY && layout.track.width > 0
+            && layout.track.maxX + 8 <= label.minX && !layout.track.intersects(label)
+    }
+    hoverView.isCollapsed = false
+    let sixItems = Array(sameStateItems.prefix(6))
+    hoverView.applyTaskProgress(TaskProgressReadResult(
+        allItems: sixItems, snapshot: .displaying(sixItems)
+    ))
+    hoverView.layoutSubtreeIfNeeded()
+    var overflowRepaintRequests = 0
+    let overflowRepaintObservation = hoverView.observe(\.needsDisplay, options: []) { _, _ in
+        overflowRepaintRequests += 1
+    }
+    let sevenItemsResult = TaskProgressReadResult(
+        allItems: sameStateItems, snapshot: .displaying(sameStateItems)
+    )
+    hoverView.applyTaskProgress(sevenItemsResult)
+    let overflowCountRepaints = overflowRepaintRequests == 1
+    hoverView.applyTaskProgress(sevenItemsResult)
+    let identicalOverflowDoesNotRepaint = overflowRepaintRequests == 1
+    overflowRepaintObservation.invalidate()
+    guard overflowLayoutChecks, overflowCountRepaints, identicalOverflowDoesNotRepaint else {
+        fputs("quota overflow layout self-test failed: geometry=\(overflowLayoutChecks); countRepaints=\(overflowCountRepaints); identicalDoesNotRepaint=\(identicalOverflowDoesNotRepaint)\n", stderr)
+        exit(1)
+    }
+
     let taskIconNames = [
         "task-running-icon.png",
         "task-waiting-icon.png",
@@ -1943,7 +2136,153 @@ func runTaskProgressSelfTest() -> Never {
         exit(1)
     }
 
-    print("task-progress-self-test: lifecycle=13/13; title=pass; visibility=pass; filtering=pass; incremental=19/19; pi=10/10; navigation=\(navigationChecks.count)/\(navigationChecks.count); attention=9/9; animation=4/4; ball-effects=9/9; text-effects=10/10; celebration=17/17; list=pass; layout=pass; icons=4/4; balls=5/5")
+    print("task-progress-self-test: lifecycle=13/13; title=pass; visibility=pass; filtering=pass; incremental=19/19; pi=10/10; navigation=\(navigationChecks.count)/\(navigationChecks.count); attention=9/9; animation=4/4; ball-effects=9/9; energy=\(energyChecks.count)/\(energyChecks.count); interaction=\(interactionChecks.count)/\(interactionChecks.count); text-effects=10/10; celebration=17/17; list=pass; layout=pass; icons=4/4; balls=5/5")
+    exit(0)
+}
+
+func runTaskBallAnimationSelfTest() -> Never {
+    let application = NSApplication.shared
+    application.setActivationPolicy(.accessory)
+    application.finishLaunching()
+    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        fputs("task-ball-animation-self-test: skipped (系统已开启减少动态效果)\n", stderr)
+        exit(1)
+    }
+    let kinds: [TaskProgressKind] = [.failed, .running, .reading, .waitingForInput, .completed]
+    let items = kinds.map {
+        TaskProgressItem(title: "动画自测 \($0.rawValue)", kind: $0,
+                         startedAt: Date(), taskID: "animation-\($0.rawValue)",
+                         target: TaskProgressTarget(threadID: "animation-\($0.rawValue)",
+                                                    client: .app, workingDirectory: nil, rolloutPath: ""))
+    }
+    func result(_ items: [TaskProgressItem]) -> TaskProgressReadResult {
+        TaskProgressReadResult(allItems: items, snapshot: .displaying(items))
+    }
+    func settle(_ seconds: TimeInterval) {
+        CATransaction.flush()
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if let event = application.nextEvent(
+                matching: .any, until: deadline, inMode: .default, dequeue: true
+            ) {
+                application.sendEvent(event)
+            }
+            application.updateWindows()
+        }
+    }
+    let size = panelSizeForTaskRows(5, showsMarketPrices: false)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.ignoresMouseEvents = true
+    window.level = .floating
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+    let view = QuotaPanelView(frame: NSRect(origin: .zero, size: size))
+    view.pointerSide = .bottom
+    view.showsMarketPrices = false
+    view.showsStockPrices = false
+    view.applyTaskProgress(result(items))
+    window.contentView = view
+    window.center()
+    window.orderFrontRegardless()
+    window.displayIfNeeded()
+    settle(0.3)
+    let visibilityDeadline = Date().addingTimeInterval(2)
+    while !window.occlusionState.contains(.visible), Date() < visibilityDeadline {
+        settle(0.1)
+    }
+    guard window.occlusionState.contains(.visible) else {
+        window.close()
+        fputs("task-ball-animation-self-test: not verified (测试窗口不可见，请在解锁且可显示窗口的桌面运行)\n", stderr)
+        exit(1)
+    }
+    view.setTaskAnimationsEnabled(true)
+    settle(0.15)
+    var failures: [String] = []
+    if !kinds.allSatisfy({ view.taskBallAnimationCounts[$0, default: 0] >= 4 }) {
+        fputs("animation-window: visible=\(window.isVisible); occlusion=\(window.occlusionState.rawValue); attached=\(view.window === window); counts=\(view.taskBallAnimationCounts)\n", stderr)
+        failures.append("concurrent-orbits")
+    }
+    let firstFrame = view.taskBallPresentationRotations
+    let firstParticles = view.taskBallParticlePositions
+    settle(0.35)
+    let secondFrame = view.taskBallPresentationRotations
+    let secondParticles = view.taskBallParticlePositions
+    if !kinds.allSatisfy({
+        guard let first = firstFrame[$0], let second = secondFrame[$0] else { return false }
+        return abs(first - second) > 0.01
+    }) { failures.append("presentation-motion") }
+    if !kinds.filter({ $0 != .completed }).allSatisfy({ kind in
+        guard let first = firstParticles[kind], let second = secondParticles[kind],
+              first.count == 12, second.count == 12 else { return false }
+        return zip(first, second).filter {
+            hypot($0.x - $1.x, $0.y - $1.y) > 0.5
+        }.count >= 8
+    }) { failures.append("particle-presentation-motion") }
+
+    let interactionBody = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
+                                 width: size.width - panelHorizontalCanvasInset * 2,
+                                 height: size.height - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
+    let interactionRow = taskProgressRowRect(index: 0, in: interactionBody)
+    let interactionPoint = CGPoint(x: interactionRow.midX, y: interactionRow.midY)
+    var openedTasks = 0
+    view.onOpenTask = { _ in openedTasks += 1 }
+    view.updateInteractionHover(at: interactionPoint)
+    if view.hoveredInteraction != .task(0) || view.interactionAnimationCount == 0 {
+        failures.append("interaction-hover")
+    }
+    if let click = NSEvent.mouseEvent(
+        with: .leftMouseDown, location: view.convert(interactionPoint, to: nil),
+        modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+    ) {
+        view.mouseDown(with: click)
+    }
+    if openedTasks != 1 || view.interactionAnimationCount > 3 {
+        failures.append("interaction-click")
+    }
+
+    let completion = items.first { $0.kind == .completed }!
+    let event = TaskAttentionEvent(taskID: taskAttentionIdentifier(for: completion)!,
+                                   previousKind: .running, item: completion)
+    view.applyTaskProgress(result(items), events: [event])
+    let celebrationStart = CACurrentMediaTime()
+    settle(0.2)
+    if !view.isTaskCelebrationActive { failures.append("celebration-start") }
+    let extraRunning = TaskProgressItem(title: "第二个执行任务", kind: .running,
+                                        startedAt: Date(), taskID: "animation-extra")
+    view.applyTaskProgress(result(items + [extraRunning]), events: [event])
+    if !view.isTaskCelebrationActive { failures.append("celebration-interrupted") }
+    settle(max(0, 10.1 - (CACurrentMediaTime() - celebrationStart)))
+    if view.isTaskCelebrationActive { failures.append("celebration-deadline") }
+
+    view.isCollapsed = true
+    if view.hoveredInteraction != nil || view.interactionAnimationCount != 0 {
+        failures.append("interaction-cleanup")
+    }
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("collapse-cleanup")
+    }
+    view.isCollapsed = false
+    settle(0.1)
+    if view.isTaskCelebrationActive { failures.append("historical-celebration-replay") }
+    view.applyTaskProgress(result([]))
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("task-removal-cleanup")
+    }
+    view.applyTaskProgress(result(items))
+    view.setTaskAnimationsEnabled(false)
+    window.orderOut(nil)
+    settle(0.15)
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("hidden-window-cleanup")
+    }
+    window.close()
+    guard failures.isEmpty else {
+        fputs("task-ball-animation-self-test: failed: \(failures.joined(separator: ", "))\n", stderr)
+        exit(1)
+    }
+    print("task-ball-animation-self-test: passed; concurrent=5/5; presentation=5/5; particles=4/4; interaction=pass; celebration=10s; cleanup=pass")
     exit(0)
 }
 
@@ -2723,6 +3062,8 @@ enum PreviewTaskMode: String {
     case completed
     case failed
     case idle
+    case multiple
+    case counts
 }
 
 private func previewSub2APIRateLimitPresentation(
@@ -2826,17 +3167,36 @@ func renderPreviewOnce(
     to outputPath: String,
     collapsed: Bool,
     usageMode: PreviewUsageMode,
-    taskMode: PreviewTaskMode
+    taskMode: PreviewTaskMode,
+    reduceMotion: Bool = false,
+    hoverInteraction: Bool = false
 ) -> Never {
     // 离屏创建 NSView 并缓存到位图，不需要真正显示窗口即可生成 UI 预览 PNG。
     let previewTaskItems: [TaskProgressItem]
     switch taskMode {
+    case .counts:
+        previewTaskItems = zip(
+            [TaskProgressKind.failed, .running, .reading, .waitingForInput, .completed],
+            [2, 3, 7, 9, 12]
+        ).flatMap { kind, count in
+            (0..<count).map {
+                TaskProgressItem(title: "并行任务 \($0 + 1)", kind: kind,
+                                 taskID: "preview-\(kind.rawValue)-\($0)")
+            }
+        }
+    case .multiple:
+        previewTaskItems = (0..<7).map {
+            TaskProgressItem(title: "并行任务 \($0 + 1)", kind: .running,
+                             taskID: "preview-\($0)")
+        }
     case .showcase:
         previewTaskItems = [
             TaskProgressItem(
                 title: "web3+ai科普视频",
                 kind: .running,
-                startedAt: Date()
+                startedAt: Date(),
+                target: TaskProgressTarget(threadID: "preview", client: .app,
+                                           workingDirectory: nil, rolloutPath: "")
             ),
             TaskProgressItem(
                 title: "等待发布确认",
@@ -2883,7 +3243,7 @@ func renderPreviewOnce(
     case .idle:
         previewTaskItems = TaskProgressSnapshot.idle.items
     }
-    let previewTaskProgress = TaskProgressSnapshot(items: previewTaskItems)
+    let previewTaskProgress = TaskProgressSnapshot.displaying(previewTaskItems)
     let previewStockConfigurations = Array(
         PanelMarkets.defaults.stockQuotes.prefix(2)
     )
@@ -2925,7 +3285,7 @@ func renderPreviewOnce(
     view.showsMarketPrices = true
     view.showsStockPrices = true
     view.applyTaskProgress(TaskProgressReadResult(
-        allItems: previewTaskProgress.items,
+        allItems: previewTaskItems,
         snapshot: previewTaskProgress
     ))
     let presentation = previewQuotaPresentation(for: usageMode)
@@ -2959,7 +3319,17 @@ func renderPreviewOnce(
     view.stockMarketState = .trading
     view.stockUpdatedText = "14:32"
     view.layoutSubtreeIfNeeded()
-    view.prepareTaskEffectPreviewFrame()
+    view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion)
+    if hoverInteraction {
+        let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
+                          width: previewSize.width - panelHorizontalCanvasInset * 2,
+                          height: previewSize.height - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
+        let row = taskProgressRowRect(index: 0, in: body)
+        let point = taskMode == .showcase
+            ? CGPoint(x: row.midX, y: row.midY)
+            : CGPoint(x: body.maxX - 29, y: body.minY + 16)
+        view.updateInteractionHover(at: point, animated: false)
+    }
 
     let scale: CGFloat = 2
     guard let bitmap = NSBitmapImageRep(

@@ -10,6 +10,8 @@ private struct Options {
     var alphaThreshold = 128
     var maxCenterErrorPoints = 0.5
     var maxCircleDeltaPoints = 0.5
+    var energyKind: String?
+    var referencePreviewPath: String?
 }
 
 private struct PixelImage {
@@ -86,7 +88,8 @@ private let usage = """
   --preview <completed-preview.png> \
   [--logical-panel-width 232] \
   [--max-center-error-pt 0.5] \
-  [--max-circle-delta-pt 0.5]
+  [--max-circle-delta-pt 0.5] \
+  [--energy-kind reading|running|waiting|failed|completed --reference-preview <idle.png>]
 """
 
 private func parsePositiveDouble(_ value: String, name: String) throws -> Double {
@@ -115,6 +118,13 @@ private func parseOptions() throws -> Options {
             options.assetPath = value
         case "--preview":
             options.previewPath = value
+        case "--energy-kind":
+            guard ["reading", "running", "waiting", "failed", "completed"].contains(value) else {
+                throw VerificationError.usage("未知球体状态：\(value)")
+            }
+            options.energyKind = value
+        case "--reference-preview":
+            options.referencePreviewPath = value
         case "--logical-panel-width":
             options.logicalPanelWidth = try parsePositiveDouble(
                 value,
@@ -254,11 +264,12 @@ private func median(_ values: [CGFloat]) -> CGFloat? {
     return sorted[middle]
 }
 
-private func detectOuterRing(
+private func matchingRegions(
     in image: PixelImage,
     searchX: Range<Int>,
-    searchY: Range<Int>
-) throws -> DetectedRing {
+    searchY: Range<Int>,
+    matching: (Int, Int, Int, Int) -> Bool
+) -> [PixelRegion] {
     var candidates = [Bool](
         repeating: false,
         count: image.width * image.height
@@ -266,11 +277,8 @@ private func detectOuterRing(
     for y in searchY {
         for x in searchX {
             let pixel = image.rgba(x: x, y: y)
-            candidates[y * image.width + x] = isOuterRingPixel(
-                red: pixel.red,
-                green: pixel.green,
-                blue: pixel.blue,
-                alpha: pixel.alpha
+            candidates[y * image.width + x] = matching(
+                pixel.red, pixel.green, pixel.blue, pixel.alpha
             )
         }
     }
@@ -318,9 +326,6 @@ private func detectOuterRing(
                 }
             }
 
-            guard min(regionBounds.width, regionBounds.height) >= 16 else {
-                continue
-            }
             ringRegions.append(PixelRegion(
                 bounds: regionBounds,
                 points: queue.map {
@@ -332,6 +337,29 @@ private func detectOuterRing(
             ))
         }
     }
+    return ringRegions
+}
+
+private func completedBallBounds(
+    in image: PixelImage, searchX: Range<Int>, searchY: Range<Int>
+) throws -> PixelBounds {
+    // Detached glow and orbit pixels are not part of the ball's silhouette.
+    guard let ball = matchingRegions(
+        in: image, searchX: searchX, searchY: searchY, matching: isCompletedBallPixel
+    ).max(by: { $0.points.count < $1.points.count }) else {
+        throw VerificationError.detection("没有检测到绿色球体")
+    }
+    return ball.bounds
+}
+
+private func detectOuterRing(
+    in image: PixelImage,
+    searchX: Range<Int>,
+    searchY: Range<Int>
+) throws -> DetectedRing {
+    let ringRegions = matchingRegions(
+        in: image, searchX: searchX, searchY: searchY, matching: isOuterRingPixel
+    ).filter { min($0.bounds.width, $0.bounds.height) >= 16 }
 
     guard let firstRegion = ringRegions.first else {
         throw VerificationError.detection("没有独立检测到完整的圆形外环")
@@ -369,10 +397,133 @@ private func format(_ value: CGFloat) -> String {
     String(format: "%.3f", Double(value))
 }
 
+private func verifyEnergyCenter(
+    in image: PixelImage, reference: PixelImage, kind: String, options: Options
+) throws {
+    guard image.width == reference.width else {
+        throw VerificationError.verification("动效与空闲预览的宽度不一致")
+    }
+    let scale = CGFloat(Double(image.width) / options.logicalPanelWidth)
+    let fraction: Double
+    switch kind {
+    case "failed": fraction = 0.15
+    case "running": fraction = 0.33
+    case "reading": fraction = 0.51
+    case "waiting": fraction = 0.69
+    default: fraction = 0.86
+    }
+    func matches(_ r: Int, _ g: Int, _ b: Int, _ a: Int) -> Bool {
+        guard a > 0 else { return false }
+        switch kind {
+        case "failed": return r - g > 30 && r - b > 20
+        case "running": return b - r > 25 && g - r > 15 && b - g > 5
+        case "reading": return r - g > 20 && b - g > 10 && b * 3 > r
+        case "waiting": return r - g > 15 && g - b > 15
+        default: return g - r > 20 && g - b > 15
+        }
+    }
+    let searchStart = max(0, Int((fraction - 0.08) * Double(image.width)))
+    let searchEnd = min(image.width, Int((fraction + 0.08) * Double(image.width)))
+    let searchX = searchStart..<searchEnd
+    let searchY = Int(30 * scale)..<min(image.height, Int(72 * scale))
+    guard let body = matchingRegions(
+        in: reference, searchX: searchX, searchY: searchY,
+        matching: { r, g, b, a in matches(r, g, b, a) && max(r, g, b) > 150 }
+    ).max(by: { $0.points.count < $1.points.count }), body.points.count > 100 else {
+        throw VerificationError.detection("没有检测到 \(kind) 球体")
+    }
+
+    var signal = [CGFloat](repeating: 0, count: image.width * image.height)
+    for y in 0..<min(image.height, Int(80 * scale)) {
+        for x in 0..<image.width {
+            let p = image.rgba(x: x, y: y)
+            let distance = hypot(CGFloat(x) + 0.5 - body.bounds.center.x,
+                                 CGFloat(y) + 0.5 - body.bounds.center.y)
+            if matches(p.red, p.green, p.blue, p.alpha),
+               max(p.red, p.green, p.blue) <= 150,
+               abs(distance - 18 * scale) <= scale {
+                signal[y * image.width + x] = CGFloat(max(p.red, p.green, p.blue))
+            }
+        }
+    }
+    func sample(_ point: CGPoint) -> CGFloat {
+        let x = Int(floor(point.x - 0.5)), y = Int(floor(point.y - 0.5))
+        guard x >= 0, y >= 0, x + 1 < image.width, y + 1 < image.height else { return 0 }
+        let dx = point.x - 0.5 - CGFloat(x), dy = point.y - 0.5 - CGFloat(y)
+        let offset = y * image.width + x
+        return (signal[offset] * (1 - dx) + signal[offset + 1] * dx) * (1 - dy)
+            + (signal[offset + image.width] * (1 - dx)
+                + signal[offset + image.width + 1] * dx) * dy
+    }
+    let directions = (0..<360).map { index -> CGPoint in
+        let angle = CGFloat(index) * .pi / 180
+        return CGPoint(x: cos(angle), y: sin(angle))
+    }
+    // Fit the visible dashed 18pt ring, rejecting the diffuse glow on either side.
+    func score(_ center: CGPoint) -> CGFloat {
+        directions.reduce(0) { result, unit in
+            func at(_ radius: CGFloat) -> CGPoint {
+                CGPoint(x: center.x + unit.x * radius, y: center.y + unit.y * radius)
+            }
+            let radius = 18 * scale
+            return result + max(0, sample(at(radius))
+                - (sample(at(radius - 2)) + sample(at(radius + 2))) / 2)
+        }
+    }
+    var center = body.bounds.center
+    var bestScore: CGFloat = -1
+    let searchRadius = Int(8 * scale)
+    for dy in -searchRadius...searchRadius {
+        for dx in -searchRadius...searchRadius {
+            let candidate = CGPoint(x: body.bounds.center.x + CGFloat(dx),
+                                    y: body.bounds.center.y + CGFloat(dy))
+            let value = score(candidate)
+            if value > bestScore { bestScore = value; center = candidate }
+        }
+    }
+    let coarseCenter = center
+    for dy in -8...8 {
+        for dx in -8...8 {
+            let candidate = CGPoint(x: coarseCenter.x + CGFloat(dx) / 8,
+                                    y: coarseCenter.y + CGFloat(dy) / 8)
+            let value = score(candidate)
+            if value > bestScore { bestScore = value; center = candidate }
+        }
+    }
+    let error = hypot(center.x - body.bounds.center.x, center.y - body.bounds.center.y) / scale
+    print("energy[\(kind)]: ball=(\(format(body.bounds.center.x)),\(format(body.bounds.center.y)))px"
+        + " ring=(\(format(center.x)),\(format(center.y)))px centerError=\(format(error))pt"
+        + " signal=\(format(bestScore))")
+    guard bestScore > 500, error <= CGFloat(options.maxCenterErrorPoints) else {
+        throw VerificationError.verification("\(kind) 环绕层中心检查失败")
+    }
+}
+
 private func run() throws {
     let options = try parseOptions()
+    var testPixels = [UInt8](repeating: 0, count: 8 * 8 * 4)
+    for (x, y) in [(0, 0), (7, 0), (2, 3), (3, 3), (2, 4), (3, 4)] {
+        let offset = (y * 8 + x) * 4
+        testPixels.replaceSubrange(offset..<offset + 4, with: [60, 220, 100, 255])
+    }
+    let testBall = try completedBallBounds(
+        in: PixelImage(width: 8, height: 8, bytesPerRow: 32, pixels: testPixels),
+        searchX: 0..<8, searchY: 0..<8
+    )
+    guard testBall.minX == 2, testBall.maxX == 3,
+          testBall.minY == 3, testBall.maxY == 4 else {
+        throw VerificationError.verification("球体分割自测失败：未排除零散光效像素")
+    }
     let asset = try loadPixelImage(at: options.assetPath!)
     let preview = try loadPixelImage(at: options.previewPath!)
+    if let kind = options.energyKind {
+        guard let referencePath = options.referencePreviewPath else {
+            throw VerificationError.usage("环绕层检查需要 --reference-preview <idle.png>")
+        }
+        try verifyEnergyCenter(in: preview, reference: loadPixelImage(at: referencePath),
+                               kind: kind, options: options)
+        return
+    }
     let assetBounds = try bounds(
         in: asset,
         xRange: 0..<asset.width,
@@ -388,11 +539,10 @@ private func run() throws {
     ))
     let searchX = searchXStart..<preview.width
     let searchY = 0..<searchYEnd
-    let ballBounds = try bounds(
+    let ballBounds = try completedBallBounds(
         in: preview,
-        xRange: searchX,
-        yRange: searchY,
-        matching: isCompletedBallPixel
+        searchX: searchX,
+        searchY: searchY
     )
     let ring = try detectOuterRing(
         in: preview,
