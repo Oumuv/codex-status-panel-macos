@@ -6,6 +6,133 @@ import CoreGraphics
 import Darwin
 import Dispatch
 import Foundation
+
+func runOrcaNavigationSelfTest() -> Never {
+    var failures: [String] = []
+    var checks = 0
+    func check(_ name: String, _ condition: Bool) {
+        checks += 1
+        if !condition { failures.append(name) }
+    }
+    let echo = NavigationCommand.run(executable: URL(fileURLWithPath: "/bin/echo"), arguments: ["navigation"])
+    check("stdout", echo.status == 0 && String(data: echo.output, encoding: .utf8) == "navigation\n")
+    let start = ProcessInfo.processInfo.systemUptime
+    let timeout = NavigationCommand.run(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], timeout: 0.1)
+    check("timeout", timeout.failure == "timedOut" && ProcessInfo.processInfo.systemUptime - start < 2)
+    let cancelled = NavigationCommand.run(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], isCancelled: { true })
+    check("cancellation", cancelled.failure == "cancelled")
+    let overflow = NavigationCommand.run(executable: URL(fileURLWithPath: "/usr/bin/yes"), arguments: [], maximumOutputBytes: 1024)
+    check("output-bound", overflow.failure == "outputTooLarge")
+    let errorOutput = NavigationCommand.run(executable: URL(fileURLWithPath: "/usr/bin/perl"), arguments: ["-e", "print STDERR 'x' x 32000; print 'ok'"])
+    check("stderr-drained", errorOutput.status == 0 && String(data: errorOutput.output, encoding: .utf8) == "ok")
+    check("invalid-json", (try? JSONDecoder().decode(OrcaNavigationResult.self, from: Data("invalid".utf8))) == nil)
+    let first = TaskProgressTarget(threadID: "00000000-0000-4000-8000-000000000001", client: .orca,
+                                   workingDirectory: "/fixture", rolloutPath: "", orcaSessionID: "first")
+    let second = TaskProgressTarget(threadID: "00000000-0000-4000-8000-000000000002", client: .orca,
+                                    workingDirectory: "/fixture", rolloutPath: "", orcaSessionID: "second")
+    let items = TaskProgressSnapshot.displaying([
+        TaskProgressItem(title: "same title", kind: .running, target: first),
+        TaskProgressItem(title: "same title", kind: .running, target: second),
+    ]).items
+    check("same-title-identities", items.count == 2 && items[0].target?.orcaSessionID != items[1].target?.orcaSessionID)
+    check("explicit-native-chat", TaskWindowNavigator.usesOrcaChatNavigation(for: first))
+    let terminal = TaskProgressTarget(threadID: first.threadID, client: .cli,
+                                     workingDirectory: "/fixture", rolloutPath: "", orcaSessionID: first.orcaSessionID)
+    check("terminal-session-hint-does-not-reroute", !TaskWindowNavigator.usesOrcaChatNavigation(for: terminal))
+    let gate = OrcaNavigationGate()
+    check("first-focus-admitted", gate.begin())
+    gate.finish(OrcaNavigationResult(outcome: "timedOut", runtimeID: "old", appPID: 42,
+                                    requestSent: true, mutationUncertain: true))
+    check("timeout-blocks-next-focus", !gate.begin())
+    gate.finish(OrcaNavigationResult(outcome: "requested", runtimeID: "new", appPID: 43,
+                                    requestSent: true, mutationUncertain: false))
+    check("late-response-and-new-identity-do-not-unblock", !gate.begin())
+    let unsent = OrcaNavigationGate()
+    check("unsent-focus-admitted", unsent.begin())
+    unsent.finish(OrcaNavigationResult(outcome: "unavailable", requestSent: false, mutationUncertain: false))
+    check("unsent-focus-can-retry", unsent.begin())
+    guard failures.isEmpty else {
+        fputs("orca-navigation-self-test: failed \(failures.joined(separator: ","))\n", stderr)
+        exit(1)
+    }
+    print("orca-navigation-self-test: \(checks)/\(checks) passed")
+    exit(0)
+}
+
+func runOrcaNavigationDiagnostic(target: TaskProgressTarget, mode: String, allowHistoryRead: Bool = false) -> Never {
+    let refusal: OrcaNavigationResult?
+    if !OrcaNavigationExperiment.isEnabled() {
+        refusal = OrcaNavigationResult(outcome: "experimentDisabled", requestSent: false, mutationUncertain: false)
+    } else if !allowHistoryRead {
+        refusal = OrcaNavigationResult(outcome: "privacyConsentRequired", requestSent: false, mutationUncertain: false)
+    } else {
+        refusal = nil
+    }
+    if let refusal {
+        if let data = try? JSONEncoder().encode(refusal), let text = String(data: data, encoding: .utf8) { print(text) }
+        fputs("\(refusal.message)\n", stderr)
+        exit(1)
+    }
+    let application = NSApplication.shared
+    application.setActivationPolicy(.accessory)
+    let navigator = TaskWindowNavigator()
+    var finished: OrcaNavigationResult?
+    var clicks = 0
+    navigator.onOrcaNavigation = { finished = $0 }
+    var window: NSWindow?
+    if mode == "--verify-orca-task-click" {
+        application.setActivationPolicy(.regular)
+        application.finishLaunching()
+        let size = panelSizeForTaskRows(1, showsMarketPrices: false)
+        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.title = "Orca Navigation Verification"
+        let view = QuotaPanelView(frame: NSRect(origin: .zero, size: size))
+        view.pointerSide = .bottom
+        view.showsMarketPrices = false
+        view.showsStockPrices = false
+        let item = TaskProgressItem(title: "Orca navigation verification", kind: .running, target: target)
+        view.applyTaskProgress(TaskProgressReadResult(allItems: [item], snapshot: .displaying([item])))
+        view.onOpenTask = { item in
+            guard let target = item.target else { return }
+            clicks += 1
+            navigator.open(target, allowHistoryRead: allowHistoryRead)
+        }
+        panel.contentView = view
+        panel.center()
+        panel.orderFrontRegardless()
+        panel.displayIfNeeded()
+        window = panel
+        let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
+                          width: size.width - panelHorizontalCanvasInset * 2,
+                          height: size.height - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
+        let row = taskProgressRowRect(index: 0, in: body)
+        let screenPoint = panel.convertPoint(toScreen: view.convert(CGPoint(x: row.midX, y: row.midY), to: nil))
+        print("verification-window: pid=\(ProcessInfo.processInfo.processIdentifier); id=\(panel.windowNumber); click-screen=\(screenPoint.x),\(screenPoint.y); timeout=90s")
+        fflush(stdout)
+    } else if mode == "--navigate-orca-task" {
+        navigator.open(target, allowHistoryRead: allowHistoryRead)
+    } else {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = OrcaTaskNavigator.perform(target, focus: false, allowHistoryRead: allowHistoryRead)
+            DispatchQueue.main.async { finished = result }
+        }
+    }
+    let deadline = Date().addingTimeInterval(window == nil ? 25 : 90)
+    while finished == nil && Date() < deadline {
+        if let event = application.nextEvent(matching: .any, until: Date().addingTimeInterval(0.05), inMode: .default, dequeue: true) {
+            application.sendEvent(event)
+        }
+        application.updateWindows()
+    }
+    window?.orderOut(nil)
+    let result = finished ?? OrcaNavigationResult(outcome: "timedOut")
+    if let data = try? JSONEncoder().encode(result), let text = String(data: data, encoding: .utf8) { print(text) }
+    if window != nil { print("title-click-count: \(clicks)") }
+    exit(["resolved", "requested"].contains(result.outcome) ? 0 : 1)
+}
 import QuartzCore
 
 func printQuotaOnce() -> Never {
@@ -1802,7 +1929,9 @@ private func orcaTaskTitleFailures(now: Date) throws -> [String] {
     }
     let reader = makeReader(urls)
     let expected = Set(["核实标准 UniApp 构建", "构建独立安卓离线界面测试 APK", "任务正文 2"])
-    record("exact-worker-id-not-coordinator", Set(reader.readResult(at: now).allItems.map(\.title)) == expected)
+    let workerItems = reader.readResult(at: now).allItems
+    record("exact-worker-id-not-coordinator", Set(workerItems.map(\.title)) == expected
+        && Set(workerItems.compactMap { $0.target?.orcaSessionID }) == Set([firstID, secondID, unknownID]))
     record("one-query-for-multiple-workers", loads == 1)
     _ = reader.readResult(at: now.addingTimeInterval(1))
     record("query-is-throttled", loads == 1)
