@@ -2801,7 +2801,8 @@ func runTaskProgressSelfTest() -> Never {
         exit(1)
     }
 
-    let hoverView = QuotaPanelView(frame: CGRect(x: 0, y: 0, width: 232, height: 260))
+    let hoverView = QuotaPanelView(frame: CGRect(x: 0, y: 0, width: 232, height: 260),
+                                  marketPricesEnabled: false, stockPricesEnabled: false)
     hoverView.pointerSide = .bottom
     hoverView.applyTaskProgress(TaskProgressReadResult(
         allItems: [attentionRunning, attentionFailed],
@@ -2869,7 +2870,10 @@ func runTaskProgressSelfTest() -> Never {
     hoverView.scrollTaskList(by: -rowHeight / 2, at: hoverPoint)
     hoverView.applyTaskProgress(sevenItemsResult)
     scrollChecks.append(hoverView.taskProgress.items == Array(sameStateItems[1...5]))
-    let departingRows = hoverView.subviews.filter { $0.frame == firstRow }
+    let taskClip = hoverView.subviews.first {
+        $0.frame.minY == firstRow.minY && $0.frame.height == rowHeight * 5
+    }
+    let departingRows = taskClip?.subviews.filter { $0.frame.minY == 0 } ?? []
     hoverView.scrollTaskList(by: -rowHeight * 100, at: hoverPoint)
     scrollChecks.append(hoverView.taskProgress.items == Array(sameStateItems[2...6])
         && hoverView.frame.size == originalSize && hoverView.hoveredInteraction == .task(0)
@@ -2934,6 +2938,209 @@ func runTaskProgressSelfTest() -> Never {
     }
 
     print("task-progress-self-test: lifecycle=13/13; title=pass; visibility=pass; filtering=pass; incremental=19/19; pi=10/10; navigation=\(navigationChecks.count)/\(navigationChecks.count); attention=9/9; animation=4/4; ball-effects=9/9; energy=\(energyChecks.count)/\(energyChecks.count); interaction=\(interactionChecks.count)/\(interactionChecks.count); scroll=\(scrollChecks.count)/\(scrollChecks.count); text-effects=10/10; celebration=17/17; list=pass; layout=pass; icons=4/4; balls=5/5")
+    exit(0)
+}
+
+func runTaskScrollSelfTest() -> Never {
+    var checks: [(String, Bool)] = []
+    func check(_ name: String, _ passed: Bool) { checks.append((name, passed)) }
+    let height = taskProgressRowHeight
+    var state = TaskListScrollState()
+    state.scroll(by: 2.5, maximum: 46, animated: false, at: 0)
+    check("continuous-precise-position", state.offset == 2.5 && !state.isAnimating)
+    state.scroll(by: 1000, maximum: 46, animated: false, at: 0)
+    check("bottom-clamp", state.offset == 46)
+    state.scroll(by: -1000, maximum: 46, animated: false, at: 0)
+    check("top-clamp", state.offset == 0)
+    state.scroll(by: 23, maximum: 46, animated: true, at: 0)
+    state.advance(to: 0.03)
+    let intermediate = state.offset
+    check("wheel-intermediate", intermediate > 0 && intermediate < 23)
+    state.scroll(by: -4, maximum: 46, animated: true, at: 0.03)
+    state.advance(to: 0.04)
+    check("immediate-reversal", state.offset < intermediate)
+    state.advance(to: 1)
+    check("finite-settle", state.offset == state.target && !state.isAnimating)
+    state.scroll(by: 23, maximum: 46, animated: true, at: 1)
+    let beforeNative = state.offset
+    state.stop(maximum: 46)
+    state.scroll(by: 1.25, maximum: 46, animated: false, at: 1)
+    state.scroll(by: 0.5, maximum: 46, animated: false, at: 1)
+    check("native-momentum-no-extra-tail", state.offset == beforeNative + 1.75 && !state.isAnimating)
+    state.scroll(by: 23, maximum: 46, animated: false, at: 1)
+    check("reduced-motion-direct", state.offset == state.target && !state.isAnimating)
+    state.scroll(by: -10, maximum: 46, animated: true, at: 2)
+    let stopped = state.offset
+    state.stop(maximum: 46)
+    state.advance(to: 3)
+    check("stop-freezes-presentation", state.offset == stopped && !state.isAnimating)
+    state.stop(maximum: 1)
+    check("content-shrink-clamp", state.offset == 1 && state.target == 1)
+
+    var deadlineState = TaskListScrollState()
+    deadlineState.scroll(by: height, maximum: 46, animated: true, at: 0)
+    deadlineState.advance(to: 0.089)
+    check("89ms-still-interpolating", deadlineState.offset > 0
+          && deadlineState.offset < height && deadlineState.isAnimating)
+    deadlineState.advance(to: 0.09)
+    check("90ms-exact-settle", deadlineState.offset == height && !deadlineState.isAnimating)
+
+    for (name, precise, phase, momentum, reduceMotion, expected) in [
+        ("wheel", false, NSEvent.Phase(), NSEvent.Phase(), false, true),
+        ("precise", true, [], [], false, false),
+        ("gesture-began", false, .began, [], false, false),
+        ("gesture-changed", false, .changed, [], false, false),
+        ("gesture-ended", false, .ended, [], false, false),
+        ("momentum-began", false, [], .began, false, false),
+        ("momentum-changed", false, [], .changed, false, false),
+        ("momentum-ended", false, [], .ended, false, false),
+        ("reduced-motion", false, [], [], true, false),
+    ] {
+        let interpolates = shouldInterpolateTaskScroll(
+            hasPreciseScrollingDeltas: precise, phase: phase, momentumPhase: momentum,
+            canAnimateEffects: shouldAnimateTaskEffects(
+                isWindowVisible: true, isWindowOccluded: false, reduceMotion: reduceMotion))
+        check("production-input-routing-\(name)", interpolates == expected)
+    }
+    check("production-input-routing-ineligible", !shouldInterpolateTaskScroll(
+        hasPreciseScrollingDeltas: false, phase: [], momentumPhase: [],
+        canAnimateEffects: shouldAnimateTaskEffects(
+            isWindowVisible: false, isWindowOccluded: true, reduceMotion: false)))
+
+    let items = (0..<8).map {
+        TaskProgressItem(title: "Fixture \($0)", kind: .running,
+                         taskID: "scroll-\($0)",
+                         target: TaskProgressTarget(threadID: "scroll-\($0)", client: .app,
+                                                    workingDirectory: nil, rolloutPath: ""))
+    }
+    let view = QuotaPanelView(frame: CGRect(x: 0, y: 0, width: 232, height: 330),
+                             marketPricesEnabled: false, stockPricesEnabled: false)
+    view.pointerSide = .bottom
+    func apply(_ items: [TaskProgressItem]) {
+        view.applyTaskProgress(TaskProgressReadResult(allItems: items, snapshot: .displaying(items)))
+        view.layoutSubtreeIfNeeded()
+    }
+    apply(items)
+    let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
+                      width: 232 - panelHorizontalCanvasInset * 2,
+                      height: 330 - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
+    let first = taskProgressRowRect(index: 0, in: body)
+    let point = CGPoint(x: first.midX, y: first.minY + height * 0.25)
+    view.scrollTaskList(by: -height * 0.75, at: point)
+    check("view-fractional-position", view.taskListScrollOffset == height * 0.75
+          && view.presentedTaskRowRect(index: 0, in: body).minY == first.minY - height * 0.75)
+    let edgePoint = CGPoint(x: point.x, y: first.minY + height * 0.5)
+    view.updateInteractionHover(at: edgePoint, animated: false)
+    check("presented-hover-hit", view.interactionTarget(at: edgePoint) == .task(1)
+          && view.hoveredInteraction == .task(1))
+    check("clipped-hit", view.interactionTarget(at: CGPoint(x: point.x, y: first.minY - 1)) == nil
+          && view.interactionTarget(at: CGPoint(x: point.x, y: first.minY + height * 5)) == nil)
+    var opened: TaskProgressItem?
+    view.onOpenTask = { opened = $0 }
+    if let click = NSEvent.mouseEvent(with: .leftMouseDown,
+                                      location: view.convert(edgePoint, to: nil),
+                                      modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                      context: nil, eventNumber: 1, clickCount: 1, pressure: 1) {
+        view.mouseDown(with: click)
+    }
+    check("presented-click-task", opened == items[1])
+    let clip = view.subviews.first { $0.subviews.count == 6 }
+    check("status-rows-share-clip-and-offset", clip?.layer?.masksToBounds == true
+          && clip?.frame.minY == first.minY
+          && clip?.subviews.count == 6
+          && clip?.subviews.contains { $0.frame.minY == -height * 0.75 } == true)
+    view.scrollTaskList(by: -height * 100, at: point)
+    check("view-bottom-clamp", view.taskListScrollOffset == height * 3)
+    apply(Array(items.prefix(6)))
+    check("update-clamps-visible-rows", view.taskListScrollOffset == height)
+    view.scrollTaskList(by: height / 2, at: point)
+    apply(Array(items.reversed()))
+    check("replacement-retains-valid-offset", view.taskListScrollOffset == height / 2)
+    apply(items)
+    view.scrollTaskList(by: height * 100, at: point)
+    view.scrollTaskList(by: -height * 0.25, at: point)
+    view.scrollTaskList(by: -height, at: point, animated: true)
+    if let click = NSEvent.mouseEvent(with: .leftMouseDown,
+                                      location: view.convert(edgePoint, to: nil),
+                                      modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                      context: nil, eventNumber: 2, clickCount: 1, pressure: 1) {
+        view.mouseDown(with: click)
+    }
+    check("click-during-interpolation-uses-presentation", opened == items[0]
+          && !view.isTaskListScrolling && view.taskListScrollOffset == height * 0.25)
+    view.scrollTaskList(by: -height, at: point, animated: true)
+    check("wheel-starts-timer", view.isTaskListScrolling)
+    apply(Array(items.prefix(7)))
+    check("collection-update-stops", !view.isTaskListScrolling)
+    view.scrollTaskList(by: -height, at: point, animated: true)
+    view.isCollapsed = true
+    check("collapse-stops", !view.isTaskListScrolling)
+    let collapsedOffset = view.taskListScrollOffset
+    view.scrollTaskList(by: height, at: point)
+    check("collapsed-ignores-scroll", view.taskListScrollOffset == collapsedOffset)
+    view.isCollapsed = false
+    view.scrollTaskList(by: -height, at: point, animated: true)
+    view.isHidden = true
+    check("hidden-stops", !view.isTaskListScrolling)
+    view.isHidden = false
+    view.scrollTaskList(by: -height, at: point, animated: true)
+    view.viewDidMoveToWindow()
+    check("detached-stops", !view.isTaskListScrolling)
+    apply(Array(items.prefix(2)))
+    check("short-list-resets", view.taskListScrollOffset == 0 && view.taskProgress.items.count == 2)
+    apply([])
+    check("empty-list-idle", view.taskListScrollOffset == 0 && view.taskProgress == .idle)
+
+    // Enable only the offscreen row layers; never create or order a real window.
+    let attentionItems = [TaskProgressKind.running, .waitingForInput, .failed].map {
+        TaskProgressItem(title: "Hidden fixture", kind: $0, taskID: "hidden-\($0.rawValue)")
+    }
+    apply(attentionItems)
+    let attentionRows = view.subviews.flatMap(\.subviews)
+        .compactMap { $0 as? TaskAttentionRowView }.sorted { $0.frame.minY < $1.frame.minY }
+    func animationKeys(_ layer: CALayer?) -> [String] {
+        guard let layer else { return [] }
+        return (layer.animationKeys() ?? []) + (layer.sublayers ?? []).flatMap { animationKeys($0) }
+    }
+    func enableAttentionRows() {
+        for (row, item) in zip(attentionRows, attentionItems) {
+            row.update(kind: item.kind, text: item.statusText, animationsEnabled: true)
+        }
+    }
+    enableAttentionRows()
+    check("attention-fixture-starts", attentionRows.count == 3
+          && attentionRows.allSatisfy { animationKeys($0.layer).contains("ambientScan") }
+          && attentionRows.flatMap { animationKeys($0.layer) }.filter { $0 == "ambientGlow" }.count == 2)
+    for cycle in 1...2 {
+        view.isHidden = true
+        check("hide-clears-row-layers-and-enabled-cache-\(cycle)", attentionRows.allSatisfy {
+            !$0.animationsEnabled && animationKeys($0.layer).isEmpty
+        })
+        view.isHidden = false
+        // Same enabled update used by production once the window is visible again.
+        enableAttentionRows()
+        let keys = attentionRows.flatMap { animationKeys($0.layer) }
+        check("unhide-rebuilds-unchanged-row-layers-\(cycle)",
+              keys.filter { $0 == "ambientScan" }.count == 3
+              && keys.filter { $0 == "ambientGlow" }.count == 2
+              && !keys.contains("entranceScan") && !keys.contains("entranceGlow"))
+    }
+    weak var releasedView: QuotaPanelView?
+    autoreleasepool {
+        let temporary = QuotaPanelView(frame: view.frame, marketPricesEnabled: false,
+                                      stockPricesEnabled: false)
+        temporary.pointerSide = .bottom
+        temporary.applyTaskProgress(TaskProgressReadResult(allItems: items, snapshot: .displaying(items)))
+        temporary.scrollTaskList(by: -height, at: point, animated: true)
+        releasedView = temporary
+    }
+    check("timer-does-not-retain-view", releasedView == nil)
+    let failures = checks.filter { !$0.1 }.map(\.0)
+    guard failures.isEmpty else {
+        fputs("task-scroll-self-test: failed: \(failures.joined(separator: ", "))\n", stderr)
+        exit(1)
+    }
+    print("task-scroll-self-test: passed; checks=\(checks.count); fixture-only; no-window")
     exit(0)
 }
 
@@ -3984,7 +4191,8 @@ func renderPreviewOnce(
     usageMode: PreviewUsageMode,
     taskMode: PreviewTaskMode,
     reduceMotion: Bool = false,
-    hoverInteraction: Bool = false
+    hoverInteraction: Bool = false,
+    scrollOffset: CGFloat = 0
 ) -> Never {
     // 离屏创建 NSView 并缓存到位图，不需要真正显示窗口即可生成 UI 预览 PNG。
     let previewTaskItems: [TaskProgressItem]
@@ -4002,7 +4210,9 @@ func renderPreviewOnce(
     case .multiple, .multipleScrolled:
         previewTaskItems = (0..<7).map {
             TaskProgressItem(title: "并行任务 \($0 + 1)", kind: .running,
-                             taskID: "preview-\($0)")
+                             taskID: "preview-\($0)",
+                             target: TaskProgressTarget(threadID: "preview-\($0)", client: .app,
+                                                        workingDirectory: nil, rolloutPath: ""))
         }
     case .showcase:
         previewTaskItems = [
@@ -4094,7 +4304,8 @@ func renderPreviewOnce(
             showsStockPrices: true,
             stockRowCount: previewStockConfigurations.count
         )
-    let view = QuotaPanelView(frame: NSRect(origin: .zero, size: previewSize))
+    let view = QuotaPanelView(frame: NSRect(origin: .zero, size: previewSize),
+                             marketPricesEnabled: true, stockPricesEnabled: true)
     view.pointerSide = .bottom
     view.isCollapsed = collapsed
     view.showsMarketPrices = true
@@ -4134,12 +4345,12 @@ func renderPreviewOnce(
     view.stockMarketState = .trading
     view.stockUpdatedText = "14:32"
     view.layoutSubtreeIfNeeded()
-    if taskMode == .multipleScrolled {
+    if taskMode == .multipleScrolled || scrollOffset != 0 {
         let firstRow = taskProgressRowRect(index: 0, in: NSRect(
             x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
             width: previewSize.width - panelHorizontalCanvasInset * 2, height: previewSize.height
         ))
-        view.scrollTaskList(by: -taskProgressRowHeight * 2,
+        view.scrollTaskList(by: -(taskMode == .multipleScrolled ? taskProgressRowHeight * 2 : scrollOffset),
                             at: CGPoint(x: firstRow.midX, y: firstRow.midY))
     }
     view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion)
@@ -4148,7 +4359,7 @@ func renderPreviewOnce(
                           width: previewSize.width - panelHorizontalCanvasInset * 2,
                           height: previewSize.height - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
         let row = taskProgressRowRect(index: 0, in: body)
-        let point = taskMode == .showcase
+        let point = taskMode == .showcase || taskMode == .multiple
             ? CGPoint(x: row.midX, y: row.midY)
             : CGPoint(x: body.maxX - 29, y: body.minY + 16)
         view.updateInteractionHover(at: point, animated: false)

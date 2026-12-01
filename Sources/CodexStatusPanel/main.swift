@@ -16,6 +16,7 @@ let cliFlags: Set<String> = [
     "--self-test-placement",
     "--self-test-menu-controls",
     "--self-test-task-progress",
+    "--self-test-task-scroll",
     "--self-test-task-ball-animation",
     "--self-test-authentication-fallback",
     "--self-test-usage-provider",
@@ -70,6 +71,10 @@ if CommandLine.arguments.contains("--self-test-menu-controls") {
 
 if CommandLine.arguments.contains("--self-test-task-progress") {
     runTaskProgressSelfTest()
+}
+
+if CommandLine.arguments.contains("--self-test-task-scroll") {
+    runTaskScrollSelfTest()
 }
 
 if CommandLine.arguments.contains("--self-test-task-ball-animation") {
@@ -133,13 +138,23 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
     } else {
         taskMode = .showcase
     }
+    var scrollOffset: CGFloat = 0
+    if let flag = CommandLine.arguments.firstIndex(of: "--preview-scroll-offset") {
+        guard CommandLine.arguments.indices.contains(flag + 1),
+              let value = Double(CommandLine.arguments[flag + 1]), value.isFinite else {
+            fputs("--preview-scroll-offset requires a finite point offset\n", stderr)
+            exit(1)
+        }
+        scrollOffset = CGFloat(value)
+    }
     renderPreviewOnce(
         to: CommandLine.arguments[previewFlag + 1],
         collapsed: CommandLine.arguments.contains("--collapsed"),
         usageMode: usageMode,
         taskMode: taskMode,
         reduceMotion: CommandLine.arguments.contains("--preview-reduce-motion"),
-        hoverInteraction: CommandLine.arguments.contains("--preview-hover")
+        hoverInteraction: CommandLine.arguments.contains("--preview-hover"),
+        scrollOffset: scrollOffset
     )
 }
 
