@@ -663,6 +663,58 @@ private func bundledDefaultPanelConfigURL() -> URL? {
     Bundle.main.url(forResource: "default-panel-config", withExtension: "json")
 }
 
+private var panelFixture: (config: PanelConfig, url: URL, preferences: [String: Bool])?
+
+func configurePanelFixtures(arguments: [String], cliFlags: Set<String>) {
+    let offlinePanelCLIFlags = cliFlags.filter {
+        $0.hasPrefix("--self-test-") || $0 == "--render-preview"
+    }
+    let fixtureFlags = ["--fixture-panel-config", "--fixture-preferences"]
+    let commands = Set(arguments.filter { cliFlags.contains($0) })
+    guard !commands.isDisjoint(with: offlinePanelCLIFlags)
+        || arguments.contains(where: { fixtureFlags.contains($0) }) else { return }
+
+    func fail(_ message: String) -> Never {
+        fputs("panel-config-fixture: \(message)\n", stderr)
+        exit(1)
+    }
+    guard commands.count == 1,
+          commands.allSatisfy({ offlinePanelCLIFlags.contains($0) || $0 == "--print-panel-config" }) else {
+        fail("fixture 仅支持单个离线自测、预览或配置打印命令")
+    }
+    func value(for flag: String) -> String? {
+        let indices = arguments.indices.filter { arguments[$0] == flag }
+        guard !indices.isEmpty else { return nil }
+        guard indices.count == 1, let index = indices.first,
+              arguments.indices.contains(index + 1),
+              !arguments[index + 1].hasPrefix("--") else {
+            fail("\(flag) 需要一个值且不能重复")
+        }
+        return arguments[index + 1]
+    }
+
+    let environment = ProcessInfo.processInfo.environment
+    let path = value(for: "--fixture-panel-config")
+        ?? environment["CODEX_STATUS_PANEL_CONFIG"]
+        ?? environment["CODEX_PANEL_CONFIG"]
+    guard let url = path.map({ URL(fileURLWithPath: $0) }) ?? bundledDefaultPanelConfigURL(),
+          path?.isEmpty != true else {
+        fail("缺少有效配置 fixture")
+    }
+    do {
+        let preferences = try JSONDecoder().decode(
+            [String: Bool].self,
+            from: Data((value(for: "--fixture-preferences") ?? "{}").utf8)
+        )
+        guard Set(preferences.keys).isSubset(of: [marketPricesPreferenceKey, stockPricesPreferenceKey]) else {
+            fail("fixture 偏好只支持行情显示开关")
+        }
+        panelFixture = (try decodePanelConfig(at: url), url, preferences)
+    } catch {
+        fail("无法加载配置或内存偏好；不会回退到用户配置：\(error.localizedDescription)")
+    }
+}
+
 func ensureEditablePanelConfigFile() -> URL? {
     if FileManager.default.fileExists(atPath: editablePanelConfigFileURL.path) {
         return editablePanelConfigFileURL
@@ -688,6 +740,10 @@ func ensureEditablePanelConfigFile() -> URL? {
 /// 按“环境变量指定文件 → 用户文件 → App 内置文件 → 代码默认值”的顺序加载。
 /// 某一级解析失败时先记录警告，再继续尝试下一级，而不是让整个 App 启动失败。
 private func loadPanelConfig() -> LoadedPanelConfig {
+    if let fixture = panelFixture {
+        return LoadedPanelConfig(config: fixture.config, warnings: [],
+                                 sourceURL: fixture.url, sourceKind: .environment)
+    }
     var warnings: [String] = []
 
     func decodeConfig(from url: URL, source: String) -> PanelConfig? {
@@ -796,8 +852,11 @@ var stockCacheWriteInterval: TimeInterval {
     panelConfig.refresh.stockCacheWriteSeconds
 }
 let taskProgressRefreshInterval: TimeInterval = 2
-func configuredMarketPricesEnabled(for config: PanelConfig) -> Bool {
-    if let rawValue = ProcessInfo.processInfo.environment[
+func configuredMarketPricesEnabled(
+    for config: PanelConfig,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Bool {
+    if let rawValue = environment[
         "CODEX_STATUS_PANEL_SHOW_MARKET_PRICES"
     ] {
         return !isFalseEnvironmentValue(rawValue)
@@ -813,14 +872,11 @@ func resolvedMarketPricesEnabled(
     // `??` 表示左侧可选值为 nil 时才使用右侧默认值。
     storedValue ?? configuredDefault
 }
-let initialMarketPricesEnabled = resolvedMarketPricesEnabled(
-    storedValue: UserDefaults.standard.object(
-        forKey: marketPricesPreferenceKey
-    ) as? Bool,
-    configuredDefault: configuredMarketPricesEnabled(for: panelConfig)
-)
-func configuredStockPricesEnabled(for config: PanelConfig) -> Bool {
-    if let rawValue = ProcessInfo.processInfo.environment[
+func configuredStockPricesEnabled(
+    for config: PanelConfig,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Bool {
+    if let rawValue = environment[
         "CODEX_STATUS_PANEL_SHOW_STOCK_PRICES"
     ] {
         return !isFalseEnvironmentValue(rawValue)
@@ -828,12 +884,35 @@ func configuredStockPricesEnabled(for config: PanelConfig) -> Bool {
     return config.widgets.stockPrices
 }
 let stockPricesPreferenceKey = "showsStockPrices"
-let initialStockPricesEnabled = resolvedMarketPricesEnabled(
-    storedValue: UserDefaults.standard.object(
-        forKey: stockPricesPreferenceKey
-    ) as? Bool,
-    configuredDefault: configuredStockPricesEnabled(for: panelConfig)
-)
+func resolvedPanelDisplaySettings(
+    for config: PanelConfig,
+    environment: [String: String],
+    storedValue: (String) -> Bool?
+) -> (marketPrices: Bool, stockPrices: Bool) {
+    (
+        resolvedMarketPricesEnabled(
+            storedValue: storedValue(marketPricesPreferenceKey),
+            configuredDefault: configuredMarketPricesEnabled(for: config, environment: environment)
+        ),
+        resolvedMarketPricesEnabled(
+            storedValue: storedValue(stockPricesPreferenceKey),
+            configuredDefault: configuredStockPricesEnabled(for: config, environment: environment)
+        )
+    )
+}
+private let initialPanelDisplaySettings: (marketPrices: Bool, stockPrices: Bool) = {
+    if let fixture = panelFixture {
+        // Fixture preference misses fall back to fixture config, never standard defaults.
+        return resolvedPanelDisplaySettings(for: panelConfig, environment: [:]) {
+            fixture.preferences[$0]
+        }
+    }
+    return resolvedPanelDisplaySettings(
+        for: panelConfig, environment: ProcessInfo.processInfo.environment
+    ) { UserDefaults.standard.object(forKey: $0) as? Bool }
+}()
+let initialMarketPricesEnabled = initialPanelDisplaySettings.marketPrices
+let initialStockPricesEnabled = initialPanelDisplaySettings.stockPrices
 var enabledStockQuoteConfigurations: [StockQuoteConfiguration] {
     panelConfig.markets.stockQuotes.filter(\.enabled)
 }

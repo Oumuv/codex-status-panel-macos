@@ -14,6 +14,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 PREVIEW="$TMP_DIR/completed.png"
+export CODEX_STATUS_PANEL_CONFIG="$ROOT/Resources/default-panel-config.json"
 "$BIN" --render-preview "$PREVIEW" --preview-task completed >/dev/null
 
 /usr/bin/xcrun swift "$VERIFIER" \
