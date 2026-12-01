@@ -7,6 +7,7 @@ import {
     unlinkSync,
     writeFileSync,
 } from "node:fs";
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import path from "node:path";
 import type {
@@ -35,6 +36,59 @@ interface PanelState {
 const HEARTBEAT_INTERVAL_MS = 5_000;
 const STATE_FILE_RETENTION_MS = 10 * 60 * 1_000;
 const MAX_TITLE_LENGTH = 80;
+const ORCA_LOOKUP_TIMEOUT_MS = 1_500;
+
+function isOrcaWorkerPrompt(prompt: string): boolean {
+    return /^You are working (?:inside|in) Orca,/.test(prompt.trimStart());
+}
+
+function workerAssignment(prompt: string) {
+    if (!isOrcaWorkerPrompt(prompt)) return undefined;
+    const boundary = /^=== TASK ===\r?$/m.exec(prompt);
+    if (!boundary) return undefined;
+    const header = prompt.slice(0, boundary.index);
+    const taskID = /^Your task ID is: (task_[a-f0-9]{1,64})\r?$/m.exec(header)?.[1];
+    const sessionID = /^Your Orca session ID is: orca_session_id:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\r?$/im.exec(header)?.[1].toLowerCase();
+    const dispatchID = /--dispatch-id (ctx_[a-f0-9]{1,64})(?=\s|$)/.exec(header)?.[1];
+    return taskID && sessionID && dispatchID ? { taskID, sessionID, dispatchID } : undefined;
+}
+
+async function orcaTaskTitle(assignment: NonNullable<ReturnType<typeof workerAssignment>>): Promise<string | undefined> {
+    // 仅使用宿主提供的本机程序；prompt 只能提供经过格式校验的 ID。
+    const executable = process.env.ORCA_CLI_COMMAND;
+    if (!executable || !path.isAbsolute(executable)) return undefined;
+    const deadline = Date.now() + ORCA_LOOKUP_TIMEOUT_MS;
+    async function query(args: string[]) {
+        const timeout = deadline - Date.now();
+        if (timeout <= 0) return undefined;
+        return new Promise<any>((resolve) => {
+            execFile(executable!, ["orchestration", ...args, "--environment", "local", "--json"], {
+                timeout,
+                maxBuffer: 256 * 1_024,
+                killSignal: "SIGKILL",
+                windowsHide: true,
+            }, (error, stdout) => {
+                if (error) return resolve(undefined);
+                try { resolve(JSON.parse(stdout)); } catch { resolve(undefined); }
+            });
+        });
+    }
+    const dispatch = await query(["dispatch-show", "--task", assignment.taskID]);
+    const record = dispatch?.result?.dispatch;
+    if (dispatch?.ok !== true || record?.id !== assignment.dispatchID
+        || record.task_id !== assignment.taskID
+        || typeof record.assignee_orca_session_id !== "string"
+        || record.assignee_orca_session_id.toLowerCase() !== assignment.sessionID
+        || typeof record.run_id !== "string" || !/^run_[a-f0-9]{1,64}$/.test(record.run_id)) return undefined;
+    const response = await query(["task-list", "--run", record.run_id]);
+    if (response?.ok !== true || response.result?.runId !== record.run_id
+        || !Array.isArray(response.result.tasks)) return undefined;
+    const tasks = response.result.tasks.filter((task: any) => task?.id === assignment.taskID);
+    const task = tasks.length === 1 ? tasks[0] : undefined;
+    if (!task || (task.dispatchId !== undefined && task.dispatchId !== assignment.dispatchID)
+        || typeof task.title !== "string" || isOrcaWorkerPrompt(task.title)) return undefined;
+    return compactTitle(task.title);
+}
 
 function stateDirectory(): string {
     const override = process.env.CODEX_STATUS_PANEL_PI_STATE_DIR?.trim();
@@ -60,6 +114,13 @@ function sessionTitle(name: string | undefined): string {
 }
 
 function titleFromPrompt(prompt: string): string | undefined {
+    // Orca 信封整条都是控制消息；普通英文 From: 请求不受影响。
+    if (/^──── From: [^\r\n]+ \((?:orca_session_id:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|run:run_[a-f0-9]+)\) \((?:status|question|reply|handoff|escalation|worker_done)\) ────(?:\r?\n|$)/i.test(prompt.trimStart())) return undefined;
+    if (isOrcaWorkerPrompt(prompt)) {
+        const boundary = /^=== TASK ===\r?$/m.exec(prompt);
+        if (!boundary) return undefined;
+        prompt = prompt.slice(boundary.index + boundary[0].length);
+    }
     // 只去除明确的宿主上下文块，保留同一 prompt 中后续的真实用户请求。
     const text = prompt
         .replace(/^\s*\[Orca:[\s\S]*?\](?=\s*(?:\r?\n|$))/gim, "")
@@ -87,6 +148,9 @@ export default function (pi: ExtensionAPI) {
     let promptDepth = 0;
     let outcome: AgentActivityOutcome = "completed";
     let userTaskTitle: string | undefined;
+    let titleRevision = 0;
+    let currentDispatchID: string | undefined;
+    const queriedDispatches = new Set<string>();
 
     function reportWriteFailure(error: unknown): void {
         const detail = error instanceof Error ? error.message : String(error);
@@ -187,6 +251,9 @@ export default function (pi: ExtensionAPI) {
         outcome = "completed";
         state = undefined;
         userTaskTitle = undefined;
+        titleRevision += 1;
+        currentDispatchID = undefined;
+        queriedDispatches.clear();
         updateStatus(ctx, "idle");
         startHeartbeat(ctx);
     });
@@ -202,11 +269,30 @@ export default function (pi: ExtensionAPI) {
         agentActive = true;
         promptDepth = 0;
         outcome = "completed";
-        userTaskTitle = titleFromPrompt(event.prompt) ?? userTaskTitle;
+        const prompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : "";
+        const title = titleFromPrompt(prompt);
+        const assignment = workerAssignment(prompt);
+        if (assignment ? assignment.dispatchID !== currentDispatchID : title !== undefined) {
+            titleRevision += 1;
+            currentDispatchID = assignment?.dispatchID;
+            userTaskTitle = title ?? userTaskTitle;
+        }
         updateStatus(ctx, "running", {
             title: userTaskTitle ?? sessionTitle(pi.getSessionName()),
             startsTask: true,
         });
+        if (assignment && !queriedDispatches.has(assignment.dispatchID)) {
+            queriedDispatches.add(assignment.dispatchID);
+            const revision = titleRevision;
+            void orcaTaskTitle(assignment).then((resolved) => {
+                if (!resolved || revision !== titleRevision || !state) return;
+                userTaskTitle = resolved;
+                state.title = resolved;
+                writeState();
+            }).catch(() => {
+                process.stderr.write("pi-status-bridge: Orca 标题查询失败，保留任务正文\n");
+            });
+        }
     });
 
     pi.on("agent_start", (_event, ctx) => {
@@ -216,6 +302,7 @@ export default function (pi: ExtensionAPI) {
 
     pi.on("ui_prompt_start", (event, ctx) => {
         promptDepth += 1;
+        if (!agentActive && promptDepth === 1) titleRevision += 1;
         const title = agentActive
             ? undefined
             : event.title?.trim().slice(0, MAX_TITLE_LENGTH);
@@ -252,6 +339,7 @@ export default function (pi: ExtensionAPI) {
 
     pi.on("session_shutdown", (_event, ctx) => {
         stopHeartbeat();
+        titleRevision += 1;
         if (agentActive || promptDepth > 0) {
             updateStatus(ctx, "failed");
         } else if (state) {
