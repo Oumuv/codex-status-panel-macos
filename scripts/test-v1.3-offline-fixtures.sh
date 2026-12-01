@@ -73,4 +73,31 @@ if "$BIN" --print-panel-config --self-test-panel-configuration --fixture-panel-c
   exit 1
 fi
 /usr/bin/grep -q 'panel-config-fixture:' "$TMP_DIR/error"
+PLACEMENT_CONFIG="$ROOT/Resources/default-panel-config.json"
+PLACEMENT_CONFIG_SHA="$(/usr/bin/shasum -a 256 "$PLACEMENT_CONFIG" | /usr/bin/awk '{print $1}')"
+"$BIN" --print-panel-config --fixture-panel-config "$PLACEMENT_CONFIG" \
+  --fixture-preferences '{"showsMarketPrices":true,"showsStockPrices":true}' \
+  | /usr/bin/grep -q 'height=301 gap=14.0'
+PLACEMENT_FAILURES=0
+for MARKET in false true; do
+  for STOCK in false true; do
+    PREFERENCES="{\"showsMarketPrices\":$MARKET,\"showsStockPrices\":$STOCK}"
+    PLACEMENT_ARGS=(--self-test-placement --fixture-panel-config "$PLACEMENT_CONFIG" \
+      --fixture-preferences "$PREFERENCES")
+    /usr/bin/printf 'placement-matrix: argv='
+    printf ' %q' "$BIN" "${PLACEMENT_ARGS[@]}"
+    echo "; fixtureSHA256=$PLACEMENT_CONFIG_SHA; preferences=$PREFERENCES"
+    PLACEMENT_EXIT=0
+    "$BIN" "${PLACEMENT_ARGS[@]}" || PLACEMENT_EXIT=$?
+    echo "placement-matrix: market=$MARKET; stock=$STOCK; exit=$PLACEMENT_EXIT"
+    if (( PLACEMENT_EXIT != 0 )); then
+      PLACEMENT_FAILURES=$((PLACEMENT_FAILURES + 1))
+    fi
+  done
+done
+if (( PLACEMENT_FAILURES != 0 )); then
+  echo "placement-matrix: failed=$PLACEMENT_FAILURES/4" >&2
+  exit 1
+fi
 echo "offline-fixtures-self-test: passed; sentinels=2/2; memory=3/3; priority=18/18; no-fallback=4/4; invalid-preferences=3/3; command-boundary=pass"
+echo "placement-matrix: passed=4/4"

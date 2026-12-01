@@ -1186,23 +1186,25 @@ func runPlacementSelfTest() -> Never {
         let screenRect: NSRect
     }
 
+    // Gap checks need enough headroom regardless of the enabled display widgets.
+    let gapPanelSize = NSSize(width: 232, height: 143)
     let cases = [
         TestCase(
             name: "built-in-display",
             petRect: NSRect(x: 1_110, y: 318, width: 163, height: 170),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: 0, y: 0, width: 1_512, height: 982)
         ),
         TestCase(
             name: "external-negative-origin",
             petRect: NSRect(x: -554, y: 500, width: 163, height: 170),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: -1_920, y: -98, width: 1_920, height: 1_080)
         ),
         TestCase(
             name: "scaled-pet",
             petRect: NSRect(x: 420, y: 260, width: 204, height: 213),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: 0, y: 0, width: 1_920, height: 1_080)
         ),
         TestCase(
@@ -1214,13 +1216,13 @@ func runPlacementSelfTest() -> Never {
         TestCase(
             name: "left-screen-edge",
             petRect: NSRect(x: 8, y: 180, width: 80, height: 100),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: 0, y: 0, width: 1_280, height: 720)
         ),
         TestCase(
             name: "right-screen-edge",
             petRect: NSRect(x: 1_192, y: 180, width: 80, height: 100),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: 0, y: 0, width: 1_280, height: 720)
         ),
     ]
@@ -1243,6 +1245,45 @@ func runPlacementSelfTest() -> Never {
 
     let primaryScreen = NSRect(x: 0, y: 0, width: 1_512, height: 982)
     let secondaryScreen = NSRect(x: -1_920, y: -98, width: 1_920, height: 1_080)
+    let clampedCases: [(test: TestCase, expectedOrigin: NSPoint)] = [
+        (
+            TestCase(
+                name: "tall-panel-primary-screen",
+                petRect: NSRect(x: 1_110, y: 500, width: 163, height: 170),
+                panelSize: NSSize(width: 232, height: 301),
+                screenRect: primaryScreen
+            ),
+            NSPoint(x: 1_075.5, y: 673)
+        ),
+        (
+            TestCase(
+                name: "tall-panel-negative-origin",
+                petRect: NSRect(x: -554, y: 500, width: 163, height: 170),
+                panelSize: NSSize(width: 232, height: 301),
+                screenRect: secondaryScreen
+            ),
+            NSPoint(x: -588.5, y: 673)
+        ),
+    ]
+    for (test, expectedOrigin) in clampedCases {
+        let placement = panelPlacement(
+            petVisibleRect: test.petRect,
+            panelSize: test.panelSize,
+            screenVisibleFrame: test.screenRect
+        )
+        let frame = NSRect(origin: placement.origin, size: test.panelSize)
+        guard placement.origin == expectedOrigin,
+              frame.maxY == 974,
+              test.screenRect.insetBy(dx: 8, dy: 8).contains(frame),
+              placement.pointerCenterX == 116,
+              abs(placement.centerError) <= 0.01,
+              placement.actualGap == frame.minY + pointerTipBottomInset - test.petRect.maxY,
+              placement.actualGap > 0,
+              placement.actualGap < panelPetGap else {
+            fputs("\(test.name): expected origin=\(expectedOrigin) and 8pt screen margin, got \(placement)\n", stderr)
+            exit(1)
+        }
+    }
     let standaloneSize = NSSize(width: 232, height: 143)
     let savedSecondaryOrigin = NSPoint(x: -500, y: 400)
     guard standalonePanelOrigin(
@@ -1316,7 +1357,7 @@ func runPlacementSelfTest() -> Never {
         exit(1)
     }
 
-    print("placement-self-test: 13/13 passed; standalone=3/3; legacy-state=pass; compact-state=pass; anchor-state=pass; self-window=pass; gap=14.0; centerError=0.0")
+    print("placement-self-test: 13/13 passed; standalone=3/3; legacy-state=pass; compact-state=pass; anchor-state=pass; self-window=pass; gap=14.0; centerError=0.0; screen-clamp=2/2")
     exit(0)
 }
 
