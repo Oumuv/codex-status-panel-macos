@@ -12,12 +12,19 @@ enum TaskTerminalKind: Equatable {
 }
 
 final class TaskWindowNavigator {
+    private let orcaNavigator = OrcaTaskNavigator()
+    var onOrcaNavigation: ((OrcaNavigationResult) -> Void)?
     private struct CommandResult {
         let status: Int32
         let output: String
     }
 
-    func open(_ target: TaskProgressTarget) {
+    func open(_ target: TaskProgressTarget, allowHistoryRead: Bool = false) {
+        if Self.usesOrcaChatNavigation(for: target) {
+            openOrca(target, allowHistoryRead: allowHistoryRead)
+            return
+        }
+        orcaNavigator.invalidate()
         if target.client == .app {
             openInCodexApp(target)
             return
@@ -28,6 +35,17 @@ final class TaskWindowNavigator {
             } else {
                 self?.openCodexTask(target)
             }
+        }
+    }
+
+    static func usesOrcaChatNavigation(for target: TaskProgressTarget) -> Bool {
+        target.client == .orca
+    }
+
+    private func openOrca(_ target: TaskProgressTarget, allowHistoryRead: Bool) {
+        orcaNavigator.open(target, allowHistoryRead: allowHistoryRead) { [weak self] result in
+            fputs("task-navigation: orca=\(result.outcome)\n", stderr)
+            self?.onOrcaNavigation?(result)
         }
     }
 
@@ -347,26 +365,10 @@ final class TaskWindowNavigator {
         executable: String,
         arguments: [String]
     ) -> CommandResult {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        do {
-            try process.run()
-        } catch {
-            return CommandResult(
-                status: -1,
-                output: "\(executable): \(error.localizedDescription)"
-            )
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        let result = NavigationCommand.run(executable: URL(fileURLWithPath: executable), arguments: arguments, timeout: 3)
         return CommandResult(
-            status: process.terminationStatus,
-            output: String(data: data, encoding: .utf8) ?? ""
+            status: result.failure == nil ? result.status : -1,
+            output: String(data: result.output, encoding: .utf8) ?? ""
         )
     }
 

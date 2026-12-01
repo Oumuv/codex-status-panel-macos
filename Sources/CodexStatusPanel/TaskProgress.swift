@@ -67,19 +67,22 @@ struct TaskProgressTarget: Equatable {
     let workingDirectory: String?
     let rolloutPath: String
     let processID: pid_t?
+    let orcaSessionID: String?
 
     init(
         threadID: String?,
         client: CodexTaskClient,
         workingDirectory: String?,
         rolloutPath: String,
-        processID: pid_t? = nil
+        processID: pid_t? = nil,
+        orcaSessionID: String? = nil
     ) {
         self.threadID = threadID
         self.client = client
         self.workingDirectory = workingDirectory
         self.rolloutPath = rolloutPath
         self.processID = processID
+        self.orcaSessionID = orcaSessionID
     }
 }
 
@@ -326,6 +329,13 @@ final class CodexTaskProgressReader {
                 resolvedTitle = threadTitle
                     ?? sessionID.flatMap { orcaTitles?.bySessionID[$0] } ?? resolvedTitle
             }
+            let navigationTarget = item.target.map { target in
+                TaskProgressTarget(
+                    threadID: target.threadID, client: target.client,
+                    workingDirectory: target.workingDirectory, rolloutPath: target.rolloutPath,
+                    processID: target.processID, orcaSessionID: sessionID ?? target.orcaSessionID
+                )
+            }
             item = TaskProgressItem(
                 title: resolvedTitle,
                 kind: item.kind,
@@ -333,7 +343,7 @@ final class CodexTaskProgressReader {
                 statusOverride: item.statusOverride,
                 source: item.source,
                 taskID: item.taskID,
-                target: item.target
+                target: navigationTarget
             )
 
             items.append(item)

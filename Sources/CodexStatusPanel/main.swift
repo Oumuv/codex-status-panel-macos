@@ -5,7 +5,40 @@ import AppKit
 import Darwin
 import Foundation
 
-let cliFlags: Set<String> = [
+enum PanelCommandLine {
+    static let navigationFlags: Set<String> = ["--resolve-orca-task", "--navigate-orca-task", "--verify-orca-task-click"]
+
+    static func rejection(arguments: [String], cliFlags: Set<String>) -> String? {
+        let args = Array(arguments.dropFirst())
+        let commands = args.filter {
+            cliFlags.contains($0) || navigationFlags.contains($0)
+                || $0.hasPrefix("--self-test-") || $0.hasPrefix("--print-")
+        }
+        guard commands.count <= 1 else { return "一次只能执行一个命令，不能混用离线和在线模式。" }
+        if let command = commands.first, !cliFlags.contains(command), !navigationFlags.contains(command) {
+            return "未知命令：\(command)，未启动 App。"
+        }
+        if let command = commands.first, navigationFlags.contains(command) {
+            let values = args.filter { $0 != "--allow-orca-history-read" }
+            guard args.filter({ $0 == "--allow-orca-history-read" }).count <= 1,
+                  values.first == command, (3...4).contains(values.count),
+                  values.dropFirst().allSatisfy({ !$0.hasPrefix("--") }),
+                  UUID(uuidString: values[1]) != nil, values[2].hasPrefix("/"),
+                  values.count != 4 || values[3].range(of: #"^[A-Za-z0-9_-]{8,128}$"#, options: .regularExpression) != nil
+            else { return "在线定位仅接受 thread UUID、绝对工作目录、可选 Orca session ID 和 --allow-orca-history-read；禁止 fixture 或预览参数。" }
+        } else if args.contains("--allow-orca-history-read") {
+            return "历史读取授权只能用于单个 Orca 定位诊断命令。"
+        }
+        if args.contains(where: { $0.hasPrefix("--fixture-") }) {
+            guard let command = commands.first,
+                  command.hasPrefix("--self-test-") || ["--render-preview", "--print-panel-config"].contains(command)
+            else { return "fixture 仅能用于单个离线命令。" }
+        }
+        return nil
+    }
+}
+
+let cliFlags: Set<String> = Set([
     "--print-quota",
     "--print-btc",
     "--print-eth",
@@ -20,12 +53,36 @@ let cliFlags: Set<String> = [
     "--self-test-authentication-fallback",
     "--self-test-usage-provider",
     "--self-test-market-data",
+    "--self-test-orca-navigation",
     "--print-panel-config",
     "--print-task-progress",
     "--render-preview",
-]
-if CommandLine.arguments.contains(where: { cliFlags.contains($0) }) {
+]).union(PanelCommandLine.navigationFlags)
+if let rejection = PanelCommandLine.rejection(arguments: CommandLine.arguments, cliFlags: cliFlags) {
+    fputs("command-line: \(rejection)\n", stderr)
+    exit(1)
+}
+// Integration: keep release's configurePanelFixtures here, before warnings and every command dispatch.
+if CommandLine.arguments.contains(where: {
+    cliFlags.contains($0) && !PanelCommandLine.navigationFlags.contains($0) && $0 != "--self-test-orca-navigation"
+}) {
     reportPanelConfigWarnings()
+}
+
+if CommandLine.arguments.contains("--self-test-orca-navigation") {
+    runOrcaNavigationSelfTest()
+}
+for flag in PanelCommandLine.navigationFlags {
+    let values = CommandLine.arguments.filter { $0 != "--allow-orca-history-read" }
+    if let index = values.firstIndex(of: flag) {
+        let target = TaskProgressTarget(
+            threadID: values[index + 1], client: .orca,
+            workingDirectory: values[index + 2], rolloutPath: "",
+            orcaSessionID: values.indices.contains(index + 3) ? values[index + 3] : nil
+        )
+        runOrcaNavigationDiagnostic(target: target, mode: flag,
+            allowHistoryRead: CommandLine.arguments.contains("--allow-orca-history-read"))
+    }
 }
 
 if CommandLine.arguments.contains("--print-quota") {
