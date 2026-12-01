@@ -114,6 +114,38 @@ func printTaskProgressOnce() -> Never {
     exit(0)
 }
 
+func runPanelConfigurationSelfTest() -> Never {
+    var checks = 0
+    for configured in [false, true] {
+        var config = PanelConfig.fallback
+        config.widgets.cryptoPrices = configured
+        config.widgets.stockPrices = !configured
+        for environmentValue in [nil, "true", "false"] as [String?] {
+            var environment: [String: String] = [:]
+            if let value = environmentValue {
+                environment["CODEX_STATUS_PANEL_SHOW_MARKET_PRICES"] = value
+                environment["CODEX_STATUS_PANEL_SHOW_STOCK_PRICES"] = value
+            }
+            for stored in [nil, false, true] as [Bool?] {
+                var reads: [String] = []
+                let result = resolvedPanelDisplaySettings(for: config, environment: environment) {
+                    reads.append($0)
+                    return stored
+                }
+                guard result.marketPrices == (stored ?? environmentValue.map { $0 == "true" } ?? configured),
+                      result.stockPrices == (stored ?? environmentValue.map { $0 == "true" } ?? !configured),
+                      reads == [marketPricesPreferenceKey, stockPricesPreferenceKey] else {
+                    fputs("panel-configuration-self-test: preference priority failed\n", stderr)
+                    exit(1)
+                }
+                checks += 1
+            }
+        }
+    }
+    print("panel-configuration-self-test: passed; priority=\(checks)/\(checks); preferences=memory")
+    exit(0)
+}
+
 func runMenuControlsSelfTest() -> Never {
     let redrawView = QuotaPanelView(
         frame: NSRect(origin: .zero, size: expandedPanelSize)
@@ -230,7 +262,8 @@ func runMenuControlsSelfTest() -> Never {
         ) == "Codex 状态面板：Sub2API 未连接",
         panelConfigFileURL.path.hasSuffix("default-panel-config.json")
             || panelConfigFileURL.path.hasSuffix("/panel-config.json"),
-        editablePanelConfigFileURL.path.hasSuffix("/panel-config.json"),
+        editablePanelConfigFileURL == panelConfigFileURL
+            || editablePanelConfigFileURL.path.hasSuffix("/panel-config.json"),
     ]
 
     guard checks.allSatisfy({ $0 }) else {
@@ -1361,7 +1394,8 @@ private func taskProgressIncrementalFailures(now: Date) throws -> [String] {
         CodexTaskProgressReader(
             rolloutURLsProvider: urls,
             threadTitlesOverride: [:],
-            unreadThreadIDsOverride: []
+            unreadThreadIDsOverride: [],
+            orcaTitleReader: OrcaTaskTitleReader { nil }
         )
     }
 
@@ -1865,7 +1899,8 @@ private func codexTerminalVisibilityFailures() throws -> [String] {
         CodexTaskProgressReader(
             rolloutURLsProvider: { [url] },
             threadTitlesOverride: [:],
-            unreadThreadIDsOverride: unreadIDs
+            unreadThreadIDsOverride: unreadIDs,
+            orcaTitleReader: OrcaTaskTitleReader { nil }
         )
     }
 

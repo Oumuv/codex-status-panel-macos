@@ -15,6 +15,7 @@ let cliFlags: Set<String> = [
     "--print-pet-window-diagnostics",
     "--self-test-placement",
     "--self-test-menu-controls",
+    "--self-test-panel-configuration",
     "--self-test-task-progress",
     "--self-test-task-ball-animation",
     "--self-test-authentication-fallback",
@@ -24,6 +25,7 @@ let cliFlags: Set<String> = [
     "--print-task-progress",
     "--render-preview",
 ]
+configurePanelFixtures(arguments: CommandLine.arguments, cliFlags: cliFlags)
 if CommandLine.arguments.contains(where: { cliFlags.contains($0) }) {
     reportPanelConfigWarnings()
 }
@@ -66,6 +68,10 @@ if CommandLine.arguments.contains("--self-test-placement") {
 
 if CommandLine.arguments.contains("--self-test-menu-controls") {
     runMenuControlsSelfTest()
+}
+
+if CommandLine.arguments.contains("--self-test-panel-configuration") {
+    runPanelConfigurationSelfTest()
 }
 
 if CommandLine.arguments.contains("--self-test-task-progress") {
