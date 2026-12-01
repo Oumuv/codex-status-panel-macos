@@ -14,6 +14,19 @@ RELEASE_BUILDER="$ROOT/scripts/build-release.sh"
 TMP_HOME="$(mktemp -d)"
 trap 'rm -rf "$TMP_HOME"' EXIT
 
+# FileManager and CFPreferences must both resolve inside the disposable home.
+export HOME="$TMP_HOME"
+export CFFIXED_USER_HOME="$TMP_HOME"
+export ZDOTDIR="$TMP_HOME"
+export TMPDIR="$TMP_HOME/tmp/"
+export CODEX_HOME="$TMP_HOME/.codex"
+/bin/mkdir -p "$TMPDIR" "$CODEX_HOME" "$TMP_HOME/Library/Preferences"
+unset CODEX_STATUS_PANEL_CONFIG CODEX_PANEL_CONFIG \
+  CODEX_STATUS_PANEL_SHOW_MARKET_PRICES CODEX_STATUS_PANEL_SHOW_STOCK_PRICES \
+  CODEX_STATUS_PANEL_STATE_FILE CODEX_PANEL_STATE_FILE \
+  CODEX_STATUS_PANEL_HEALTH_FILE CODEX_PANEL_HEALTH_FILE \
+  CODEX_STATUS_PANEL_PI_STATE_DIR CODEX_STATUS_PANEL_TASK_ROLLOUT_FILE CODEX_BIN
+
 EXPECTED_VERSION="$(
   /usr/bin/plutil -extract CFBundleShortVersionString raw "$INFO_PLIST"
 )"
@@ -36,7 +49,7 @@ echo "检查菜单控制自测入口..."
 "$BIN" --self-test-menu-controls | /usr/bin/grep -q 'menu-controls-self-test: passed'
 echo "检查行情数据自测入口..."
 "$BIN" --self-test-market-data \
-  | /usr/bin/grep -q 'market-data-self-test:.*bounds=pass'
+  | /usr/bin/grep -q 'market-data-self-test:.*stock-fixtures=pass; crypto-fixtures=pass; deadline=pass;.*boundaries=12/12; partial-failure=pass; timestamps=pass;.*bounds=pass'
 echo "检查任务进度自测入口..."
 "$BIN" --self-test-task-progress \
   | /usr/bin/grep -q 'task-progress-self-test:.*incremental=19/19;.*pi=10/10;.*navigation=28/28;.*icons=4/4'
@@ -90,14 +103,13 @@ USER_CONFIG_DIR="$TMP_HOME/Library/Application Support/io.github.mayday-material
 /bin/mkdir -p "$USER_CONFIG_DIR"
 /bin/cp "$ROOT/Resources/default-panel-config.json" "$USER_CONFIG_DIR/panel-config.json"
 /usr/bin/plutil -replace theme.id -string codex-user-config-test "$USER_CONFIG_DIR/panel-config.json"
-HOME="$TMP_HOME" CFFIXED_USER_HOME="$TMP_HOME" "$BIN" --print-panel-config \
+"$BIN" --print-panel-config \
   | /usr/bin/grep -q 'theme=codex-user-config-test'
 /usr/bin/plutil -replace usageProvider.baseUrl -string https://example.com \
   "$USER_CONFIG_DIR/panel-config.json"
 /usr/bin/plutil -replace usageProvider.apiKey -string self-test-panel-secret \
   "$USER_CONFIG_DIR/panel-config.json"
-CONFIG_OUTPUT="$(HOME="$TMP_HOME" CFFIXED_USER_HOME="$TMP_HOME" \
-  "$BIN" --print-panel-config)"
+CONFIG_OUTPUT="$("$BIN" --print-panel-config)"
 if /usr/bin/grep -q \
   'self-test-panel-secret\|https://example.com' <<<"$CONFIG_OUTPUT"; then
   echo "配置诊断输出泄露了 Provider URL 或 API Key" >&2

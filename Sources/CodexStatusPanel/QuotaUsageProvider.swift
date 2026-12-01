@@ -438,7 +438,7 @@ final class BoundedURLSessionDataLoader: NSObject,
     }
 }
 
-private final class HTTPCompletionGate {
+final class HTTPCompletionGate {
     private let lock = NSLock()
     private var isCompleted = false
 

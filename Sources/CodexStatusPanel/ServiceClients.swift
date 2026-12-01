@@ -362,7 +362,6 @@ private struct MarketPriceClientError: LocalizedError {
 
 /// 使用 URLSession 异步读取单个交易对的最新价格。
 final class MarketPriceClient {
-    private let decoder = JSONDecoder()
     private let symbol: String
     private let endpoint: URL
 
@@ -380,8 +379,7 @@ final class MarketPriceClient {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        // 捕获列表 `[decoder]` 只把解码器带入闭包，避免整个客户端被网络任务长期持有。
-        URLSession.shared.dataTask(with: request) { [decoder] data, response, error in
+        URLSession.shared.dataTask(with: request) { data, response, error in
             if let error {
                 completion(.failure(error))
                 return
@@ -394,16 +392,26 @@ final class MarketPriceClient {
                 completion(.failure(MarketPriceClientError(symbol: requestedSymbol, kind: .server(httpResponse.statusCode))))
                 return
             }
-            guard let data,
-                  let ticker = try? decoder.decode(BinanceTickerResponse.self, from: data),
-                  ticker.symbol == requestedSymbol,
-                  let price = Double(ticker.price),
-                  price > 0
-            else {
+            guard let data else {
                 completion(.failure(MarketPriceClientError(symbol: requestedSymbol, kind: .invalidPrice)))
                 return
             }
-            completion(.success(price))
+            completion(Self.decodePrice(data: data, symbol: requestedSymbol))
         }.resume()
+    }
+
+    static func decodePrice(
+        data: Data,
+        symbol: String
+    ) -> Result<Double, Error> {
+        guard let ticker = try? JSONDecoder().decode(BinanceTickerResponse.self, from: data),
+              ticker.symbol == symbol,
+              let price = Double(ticker.price),
+              price.isFinite,
+              price > 0
+        else {
+            return .failure(MarketPriceClientError(symbol: symbol, kind: .invalidPrice))
+        }
+        return .success(price)
     }
 }

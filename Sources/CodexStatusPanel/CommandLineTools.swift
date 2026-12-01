@@ -243,6 +243,10 @@ func runMenuControlsSelfTest() -> Never {
 }
 
 func runMarketDataSelfTest() -> Never {
+    exit(marketDataSelfTestExitCode())
+}
+
+private func marketDataSelfTestExitCode() -> Int32 {
     let fetchedAt = Date(timeIntervalSince1970: 1_774_201_200)
     let quoteData = Data(#"""
     {
@@ -272,7 +276,7 @@ func runMarketDataSelfTest() -> Never {
           quote.fetchedAt == fetchedAt
     else {
         fputs("market-data-self-test: quote parsing failed\n", stderr)
-        exit(1)
+        return 1
     }
 
     let nullData = Data(#"{"rc":0,"data":null}"#.utf8)
@@ -292,14 +296,15 @@ func runMarketDataSelfTest() -> Never {
         secid: "1.000001"
     ) else {
         fputs("market-data-self-test: invalid response handling failed\n", stderr)
-        exit(1)
+        return 1
     }
 
     let loader = UsageProviderTestLoader(data: quoteData)
     var fetchedQuote: StockQuote?
-    let fetchedTask = EastMoneyMarketClient(loader: loader).fetch(
-        secid: "1.000001"
-    ) {
+    let fetchedTask = EastMoneyMarketClient(
+        loader: loader,
+        scheduleTimeout: { _, _ in }
+    ).fetch(secid: "1.000001") {
         if case .success(let value) = $0 { fetchedQuote = value }
     }
     let requestURL = loader.capturedRequests.first?.url?.absoluteString ?? ""
@@ -330,7 +335,10 @@ func runMarketDataSelfTest() -> Never {
         error: HTTPDataLoaderError.responseTooLarge
     )
     var oversizedFetchError: Error?
-    EastMoneyMarketClient(loader: oversizedLoader).fetch(secid: "1.000001") {
+    EastMoneyMarketClient(
+        loader: oversizedLoader,
+        scheduleTimeout: { _, _ in }
+    ).fetch(secid: "1.000001") {
         if case .failure(let error) = $0 { oversizedFetchError = error }
     }
     guard fetchedQuote?.code == "000001",
@@ -346,7 +354,285 @@ func runMarketDataSelfTest() -> Never {
             == .responseTooLarge("1.000001")
     else {
         fputs("market-data-self-test: request construction failed\n", stderr)
-        exit(1)
+        return 1
+    }
+
+    // Exercise fetch with the shared fake loader, not just the decoder.
+    func fetchedStockError(
+        loader: UsageProviderTestLoader
+    ) -> Error? {
+        var result: Result<StockQuote, Error>?
+        var completionCount = 0
+        let task = EastMoneyMarketClient(
+            loader: loader,
+            scheduleTimeout: { _, _ in }
+        ).fetch(secid: "1.000001") {
+            completionCount += 1
+            result = $0
+        }
+        guard task === loader.task,
+              loader.capturedRequests.count == 1,
+              completionCount == 1,
+              let result,
+              case .failure(let error) = result
+        else { return nil }
+        return error
+    }
+    for status in [429, 500] {
+        let error = fetchedStockError(loader: UsageProviderTestLoader(
+            data: quoteData,
+            statusCode: status
+        ))
+        guard error as? EastMoneyMarketClientError
+                == .server("1.000001", status) else {
+            fputs("market-data-self-test: stock HTTP \(status) failed\n", stderr)
+            return 1
+        }
+    }
+    for code in [URLError.notConnectedToInternet, URLError.timedOut] {
+        let error = fetchedStockError(loader: UsageProviderTestLoader(
+            data: nil,
+            error: URLError(code)
+        )) as NSError?
+        guard error?.domain == NSURLErrorDomain,
+              error?.code == code.rawValue else {
+            fputs("market-data-self-test: stock transport \(code.rawValue) failed\n", stderr)
+            return 1
+        }
+    }
+    let stockFailures: [(String, Data?, EastMoneyMarketClientError)] = [
+        ("missing-body", nil, .invalidResponse("1.000001")),
+        ("empty-body", Data(), .invalidResponse("1.000001")),
+        ("malformed-json", Data("{invalid".utf8), .invalidResponse("1.000001")),
+        ("missing-data", nullData, .missingData("1.000001")),
+        ("invalid-fields", invalidQuote, .invalidQuote("1.000001")),
+        ("api-error", Data(#"{"rc":1,"data":null}"#.utf8), .api("1.000001", 1)),
+        ("oversized-body", oversized, .responseTooLarge("1.000001")),
+        ("mismatched-code", Data(String(decoding: quoteData, as: UTF8.self)
+            .replacingOccurrences(of: "000001", with: "399001").utf8),
+            .invalidQuote("1.000001")),
+    ]
+    for (name, data, expected) in stockFailures {
+        let error = fetchedStockError(loader: UsageProviderTestLoader(data: data))
+        guard error as? EastMoneyMarketClientError == expected else {
+            fputs("market-data-self-test: stock \(name) failed\n", stderr)
+            return 1
+        }
+    }
+
+    // The deadline is driven by the test, so neither sleeps nor networking are needed.
+    for synchronousResponse in [false, true] {
+        for cancellationCallback in [false, true] {
+            let deadlineLoader = UsageProviderTestLoader(data: quoteData)
+            deadlineLoader.completes = synchronousResponse
+            if cancellationCallback {
+                deadlineLoader.task.onCancel = { [weak deadlineLoader] in
+                    deadlineLoader?.error = URLError(.cancelled)
+                    deadlineLoader?.complete()
+                }
+            }
+            var deadline: (() -> Void)?
+            var scheduledDelay: TimeInterval?
+            var results: [Result<StockQuote, Error>] = []
+            let task = EastMoneyMarketClient(
+                loader: deadlineLoader,
+                scheduleTimeout: { delay, action in
+                    scheduledDelay = delay
+                    deadline = action
+                }
+            ).fetch(secid: "1.000001") { results.append($0) }
+            guard task === deadlineLoader.task,
+                  deadlineLoader.capturedRequests.count == 1,
+                  scheduledDelay == 8,
+                  deadline != nil,
+                  results.count == (synchronousResponse ? 1 : 0),
+                  !deadlineLoader.task.isCancelled else {
+                fputs("market-data-self-test: deadline setup failed\n", stderr)
+                return 1
+            }
+            deadline?()
+            deadline?()
+            deadlineLoader.error = nil
+            deadlineLoader.complete()
+            deadlineLoader.complete()
+            deadlineLoader.error = URLError(.networkConnectionLost)
+            deadlineLoader.complete()
+            guard results.count == 1,
+                  deadlineLoader.task.cancellationCount
+                    == (synchronousResponse ? 0 : 1) else {
+                fputs("market-data-self-test: deadline completed more than once\n", stderr)
+                return 1
+            }
+            if synchronousResponse {
+                guard case .success(let value) = results[0],
+                      value.code == "000001" else {
+                    fputs("market-data-self-test: deadline replaced synchronous success\n", stderr)
+                    return 1
+                }
+            } else {
+                guard case .failure(let error) = results[0],
+                      error as? EastMoneyMarketClientError
+                        == .timedOut("1.000001") else {
+                    fputs("market-data-self-test: timeout or cancellation reentry failed\n", stderr)
+                    return 1
+                }
+            }
+        }
+    }
+    for synchronousResponse in [false, true] {
+        let immediateLoader = UsageProviderTestLoader(data: quoteData)
+        immediateLoader.completes = synchronousResponse
+        var immediateResults: [Result<StockQuote, Error>] = []
+        var immediateDelay: TimeInterval?
+        let immediateTask = EastMoneyMarketClient(
+            loader: immediateLoader,
+            totalTimeout: 2,
+            scheduleTimeout: { delay, action in
+                immediateDelay = delay
+                action()
+            }
+        ).fetch(secid: "1.000001") { immediateResults.append($0) }
+        immediateLoader.complete()
+        guard immediateTask === immediateLoader.task,
+              immediateDelay == 2,
+              immediateResults.count == 1,
+              immediateLoader.task.cancellationCount
+                == (synchronousResponse ? 0 : 1) else {
+            fputs("market-data-self-test: immediate deadline failed\n", stderr)
+            return 1
+        }
+        if synchronousResponse {
+            guard case .success = immediateResults[0] else {
+                fputs("market-data-self-test: immediate timer replaced success\n", stderr)
+                return 1
+            }
+        } else {
+            guard case .failure(let error) = immediateResults[0],
+                  error as? EastMoneyMarketClientError
+                    == .timedOut("1.000001") else {
+                fputs("market-data-self-test: immediate timeout error failed\n", stderr)
+                return 1
+            }
+        }
+    }
+
+    let independentLoader = UsageProviderTestLoader(data: quoteData)
+    independentLoader.completes = false
+    var independentDeadlines: [() -> Void] = []
+    let independentClient = EastMoneyMarketClient(
+        loader: independentLoader,
+        scheduleTimeout: { _, action in independentDeadlines.append(action) }
+    )
+    var firstResults: [Result<StockQuote, Error>] = []
+    var secondResults: [Result<StockQuote, Error>] = []
+    let firstTask = independentClient.fetch(secid: "1.000001") {
+        firstResults.append($0)
+    }
+    let secondTask = independentClient.fetch(secid: "1.000001") {
+        secondResults.append($0)
+    }
+    guard independentDeadlines.count == 2,
+          independentLoader.capturedRequests.count == 2,
+          firstTask !== secondTask,
+          secondTask === independentLoader.task else {
+        fputs("market-data-self-test: independent request setup failed\n", stderr)
+        return 1
+    }
+    independentDeadlines[0]()
+    independentLoader.complete(requestIndex: 1)
+    independentDeadlines[1]()
+    independentLoader.complete(requestIndex: 0)
+    guard firstResults.count == 1,
+          secondResults.count == 1,
+          case .failure(let firstError) = firstResults[0],
+          firstError as? EastMoneyMarketClientError == .timedOut("1.000001"),
+          case .success = secondResults[0],
+          (firstTask as? UsageProviderTestTask)?.cancellationCount == 1,
+          independentLoader.task.cancellationCount == 0 else {
+        fputs("market-data-self-test: request completion gates were not independent\n", stderr)
+        return 1
+    }
+
+    // The winning result may vary; exactly-once completion is the invariant.
+    for _ in 0..<16 {
+        let raceLoader = UsageProviderTestLoader(data: quoteData)
+        raceLoader.completes = false
+        var raceDeadline: (() -> Void)?
+        let resultLock = NSLock()
+        var raceResults: [Result<StockQuote, Error>] = []
+        EastMoneyMarketClient(
+            loader: raceLoader,
+            scheduleTimeout: { _, action in raceDeadline = action }
+        ).fetch(secid: "1.000001") {
+            resultLock.lock()
+            raceResults.append($0)
+            resultLock.unlock()
+        }
+        guard let raceDeadline else {
+            fputs("market-data-self-test: concurrent deadline setup failed\n", stderr)
+            return 1
+        }
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) { raceLoader.complete() }
+        DispatchQueue.global().async(group: group) { raceDeadline() }
+        guard group.wait(timeout: .now() + 1) == .success,
+              raceResults.count == 1 else {
+            fputs("market-data-self-test: concurrent deadline completed incorrectly\n", stderr)
+            return 1
+        }
+        switch raceResults[0] {
+        case .success(let value):
+            guard value.code == "000001",
+                  raceLoader.task.cancellationCount == 0 else {
+                fputs("market-data-self-test: concurrent success was cancelled\n", stderr)
+                return 1
+            }
+        case .failure(let error):
+            guard error as? EastMoneyMarketClientError == .timedOut("1.000001"),
+                  raceLoader.task.cancellationCount == 1 else {
+                fputs("market-data-self-test: concurrent timeout failed\n", stderr)
+                return 1
+            }
+        }
+    }
+
+    for symbol in ["BTCUSDT", "ETHUSDT"] {
+        for price in ["0.00000001", "3560.25", "1e308"] {
+            let data = Data("{\"symbol\":\"\(symbol)\",\"price\":\"\(price)\"}".utf8)
+            guard case .success(let value) = MarketPriceClient.decodePrice(
+                data: data,
+                symbol: symbol
+            ), value == Double(price), value.isFinite, value > 0 else {
+                fputs("market-data-self-test: \(symbol) finite positive price failed\n", stderr)
+                return 1
+            }
+        }
+        for price in ["0", "-0", "-1", "NaN", "nan", "Infinity", "-Infinity", "inf", "1e309", "-1e309", "", "-"] {
+            let data = Data("{\"symbol\":\"\(symbol)\",\"price\":\"\(price)\"}".utf8)
+            guard case .failure = MarketPriceClient.decodePrice(
+                data: data,
+                symbol: symbol
+            ) else {
+                fputs("market-data-self-test: \(symbol) accepted invalid price \(price)\n", stderr)
+                return 1
+            }
+        }
+        let invalidTickers = [
+            Data(),
+            Data("{invalid".utf8),
+            Data("{\"symbol\":\"\(symbol)\",\"price\":null}".utf8),
+            Data("{\"symbol\":\"\(symbol)\",\"price\":1e309}".utf8),
+            Data(#"{"symbol":"OTHERUSDT","price":"12.5"}"#.utf8),
+        ]
+        for data in invalidTickers {
+            guard case .failure = MarketPriceClient.decodePrice(
+                data: data,
+                symbol: symbol
+            ) else {
+                fputs("market-data-self-test: \(symbol) invalid ticker failed\n", stderr)
+                return 1
+            }
+        }
     }
 
     let newConfigJSON = #"""
@@ -379,7 +665,7 @@ func runMarketDataSelfTest() -> Never {
           legacyConfig?.refresh.stockSeconds == 30
     else {
         fputs("market-data-self-test: config compatibility failed\n", stderr)
-        exit(1)
+        return 1
     }
 
     func refreshConfig(
@@ -425,7 +711,7 @@ func runMarketDataSelfTest() -> Never {
         highError.localizedDescription.contains("refresh.\(field)"),
         highError.localizedDescription.contains("\(minimum)...86400") else {
             fputs("market-data-self-test: \(field) bounds failed\n", stderr)
-            exit(1)
+            return 1
         }
     }
     guard case .failure(let nonFiniteError) = refreshConfig(
@@ -435,7 +721,7 @@ func runMarketDataSelfTest() -> Never {
     ), nonFiniteError.localizedDescription.contains("refresh.cryptoSeconds"),
     nonFiniteError.localizedDescription.contains("5...86400") else {
         fputs("market-data-self-test: non-finite interval failed\n", stderr)
-        exit(1)
+        return 1
     }
 
     let duplicateMarkets = Data(#"{"stockQuotes":[{"secid":"1.000001","enabled":true},{"secid":"1.000001","enabled":true}]}"#.utf8)
@@ -460,7 +746,7 @@ func runMarketDataSelfTest() -> Never {
     orderedMarkets?.stockQuotes.map(\.secid)
         == ["0.399006", "1.000001", "0.399001"] else {
         fputs("market-data-self-test: stock config bounds failed\n", stderr)
-        exit(1)
+        return 1
     }
 
     let iso = ISO8601DateFormatter()
@@ -479,7 +765,189 @@ func runMarketDataSelfTest() -> Never {
           nextStockSessionBoundary(after: preOpen) == morning
     else {
         fputs("market-data-self-test: session schedule failed\n", stderr)
-        exit(1)
+        return 1
+    }
+
+    let boundaryCases: [(String, StockSessionPeriod, StockSessionPeriod)] = [
+        ("2026-07-27T01:30:00Z", .preOpen, .morningTrading),
+        ("2026-07-27T03:30:00Z", .morningTrading, .lunchClosed),
+        ("2026-07-27T05:00:00Z", .lunchClosed, .afternoonTrading),
+        ("2026-07-27T07:00:00Z", .afternoonTrading, .closed),
+    ]
+    for (timestamp, beforePeriod, afterPeriod) in boundaryCases {
+        guard let boundary = iso.date(from: timestamp),
+              nextStockSessionBoundary(after: boundary.addingTimeInterval(-1))
+                == boundary else {
+            fputs("market-data-self-test: next session boundary \(timestamp) failed\n", stderr)
+            return 1
+        }
+        for offset in [-1.0, 0, 1] {
+            let date = boundary.addingTimeInterval(offset)
+            let period = offset < 0 ? beforePeriod : afterPeriod
+            let expectedDelay: TimeInterval = offset < 0 ? 1
+                : (period.expectsTrading ? 15 : 60)
+            guard stockSessionPeriod(at: date) == period,
+                  stockRefreshDelay(
+                    state: beforePeriod.displayState,
+                    at: date,
+                    activeInterval: 15,
+                    closedInterval: 60
+                  ) == expectedDelay,
+                  let next = nextStockSessionBoundary(after: date),
+                  next > date else {
+                fputs("market-data-self-test: boundary \(timestamp) offset \(offset) failed\n", stderr)
+                return 1
+            }
+        }
+    }
+    guard let tradingDate = iso.date(from: "2026-07-27T02:00:00Z"),
+          let fridayClosed = iso.date(from: "2026-07-24T07:00:00Z"),
+          nextStockSessionBoundary(after: fridayClosed) == morning,
+          nextStockSessionBoundary(after: weekend) == morning else {
+        fputs("market-data-self-test: next trading day failed\n", stderr)
+        return 1
+    }
+    for state in [StockMarketDisplayState.stale, .offline, .unconfigured] {
+        guard stockRefreshDelay(
+            state: state,
+            at: tradingDate,
+            activeInterval: 15,
+            closedInterval: 60
+        ) == 60 else {
+            fputs("market-data-self-test: \(state.rawValue) slow interval failed\n", stderr)
+            return 1
+        }
+    }
+
+    let activityConfigurations = orderedMarkets?.stockQuotes ?? []
+    func activityQuote(latest: Double, fetchedAt: Date) -> StockQuote {
+        StockQuote(
+            secid: quote.secid,
+            code: quote.code,
+            name: quote.name,
+            latest: latest,
+            change: quote.change,
+            changePercent: quote.changePercent,
+            volume: quote.volume,
+            amount: quote.amount,
+            fetchedAt: fetchedAt
+        )
+    }
+    var partialQuotesBySecID = [quote.secid: quote]
+    guard let missingSignature = stockActivitySignature(
+        configurations: activityConfigurations,
+        quotesBySecID: partialQuotesBySecID
+    ), missingSignature == quote.activitySignature,
+    stockActivitySignature(
+        configurations: activityConfigurations,
+        quotesBySecID: [:]
+    ) == nil else {
+        fputs("market-data-self-test: production signature with missing rows failed\n", stderr)
+        return 1
+    }
+
+    // Missing configured rows must not prevent observing the available quote.
+    var partialTracker = StockActivityTracker()
+    let partialCases: [(TimeInterval, Double, StockMarketDisplayState)] = [
+        (0, quote.latest, .verifying),
+        (30, quote.latest, .verifying),
+        (60, quote.latest, .verifying),
+        (120, quote.latest, .stale),
+        (150, quote.latest + 1, .trading),
+    ]
+    for (offset, latest, expected) in partialCases {
+        partialQuotesBySecID[quote.secid] = activityQuote(
+            latest: latest,
+            fetchedAt: tradingDate.addingTimeInterval(offset)
+        )
+        guard let signature = stockActivitySignature(
+            configurations: activityConfigurations,
+            quotesBySecID: partialQuotesBySecID
+        ), (latest == quote.latest
+            ? signature == missingSignature : signature != missingSignature),
+        stockMarketStateAfterRefresh(
+            successCount: 1,
+            signature: signature,
+            at: tradingDate.addingTimeInterval(offset),
+            tracker: &partialTracker
+        ) == expected else {
+            fputs("market-data-self-test: persistent missing row at \(offset) failed\n", stderr)
+            return 1
+        }
+    }
+    let retainedQuote = StockQuote(
+        secid: "0.399001",
+        code: "399001",
+        name: "深证成指",
+        latest: 10_842.18,
+        change: -34.5,
+        changePercent: -0.32,
+        volume: 654_321,
+        amount: 98_765,
+        fetchedAt: tradingDate.addingTimeInterval(-3_600)
+    )
+    var activeQuotesBySecID = [quote.secid: quote, retainedQuote.secid: retainedQuote]
+    guard let initialActiveSignature = stockActivitySignature(
+        configurations: activityConfigurations,
+        quotesBySecID: activeQuotesBySecID
+    ) else {
+        fputs("market-data-self-test: production signature with retained quote failed\n", stderr)
+        return 1
+    }
+    var activeSignature = initialActiveSignature
+    var activePartialTracker = StockActivityTracker()
+    activePartialTracker.reset(signature: activeSignature)
+    let activePartialCases: [(TimeInterval, Int, Double, StockMarketDisplayState)] = [
+        (0, 2, quote.latest + 1, .trading),
+        (30, 1, quote.latest + 1, .trading),
+        (60, 1, quote.latest + 1, .trading),
+        (120, 1, quote.latest + 1, .stale),
+        (150, 0, quote.latest + 1, .offline),
+        (180, 1, quote.latest + 2, .trading),
+    ]
+    for (offset, successCount, latest, expected) in activePartialCases {
+        let previousPrice = activeQuotesBySecID[quote.secid]?.latest
+        if successCount > 0 {
+            activeQuotesBySecID[quote.secid] = activityQuote(
+                latest: latest,
+                fetchedAt: tradingDate.addingTimeInterval(offset)
+            )
+        }
+        guard let signature = stockActivitySignature(
+            configurations: activityConfigurations,
+            quotesBySecID: activeQuotesBySecID
+        ), signature.contains(retainedQuote.activitySignature),
+        activeQuotesBySecID[retainedQuote.secid] == retainedQuote,
+        (latest == previousPrice
+            ? signature == activeSignature : signature != activeSignature),
+        stockMarketStateAfterRefresh(
+            successCount: successCount,
+            signature: signature,
+            at: tradingDate.addingTimeInterval(offset),
+            tracker: &activePartialTracker
+        ) == expected else {
+            fputs("market-data-self-test: active partial failure at \(offset) failed\n", stderr)
+            return 1
+        }
+        activeSignature = signature
+    }
+    guard stockMarketStateAfterRefresh(
+        successCount: 1,
+        signature: activeSignature,
+        at: lunch,
+        tracker: &activePartialTracker
+    ) == .lunchClosed,
+    activePartialTracker.unchangedCount == 0,
+    activePartialTracker.unchangedSince == nil,
+    !activePartialTracker.hasObservedActivity,
+    stockMarketStateAfterRefresh(
+        successCount: 1,
+        signature: activeSignature,
+        at: afternoon,
+        tracker: &activePartialTracker
+    ) == .verifying else {
+        fputs("market-data-self-test: session activity reset failed\n", stderr)
+        return 1
     }
 
     var activityTracker = StockActivityTracker()
@@ -512,7 +980,7 @@ func runMarketDataSelfTest() -> Never {
           activityTracker.unchangedCount == 0,
           activityTracker.unchangedSince == nil else {
         fputs("market-data-self-test: activity tracking failed\n", stderr)
-        exit(1)
+        return 1
     }
 
     let cacheDirectory = FileManager.default.temporaryDirectory
@@ -520,18 +988,20 @@ func runMarketDataSelfTest() -> Never {
             "codex-status-panel-stock-cache-\(UUID().uuidString)",
             isDirectory: true
         )
+    defer { try? FileManager.default.removeItem(at: cacheDirectory) }
     let cacheURL = cacheDirectory.appendingPathComponent("stock-quotes.json")
     let cache = StockQuoteCache(fileURL: cacheURL)
+    let savedToday = fetchedAt.addingTimeInterval(24 * 60 * 60)
     var firstCacheSize = Int.max
     do {
         try cache.save(quotes: [quote], savedAt: fetchedAt)
         firstCacheSize = (try cacheURL.resourceValues(
             forKeys: [.fileSizeKey]
         )).fileSize ?? Int.max
-        try cache.save(quotes: [quote], savedAt: fetchedAt.addingTimeInterval(1))
+        try cache.save(quotes: [quote], savedAt: savedToday)
     } catch {
         fputs("market-data-self-test: cache write failed: \(error)\n", stderr)
-        exit(1)
+        return 1
     }
     let cached = cache.load(allowedSecIDs: ["1.000001"])
     let cacheFiles = (try? FileManager.default.contentsOfDirectory(
@@ -540,12 +1010,14 @@ func runMarketDataSelfTest() -> Never {
     let cacheSize = (try? cacheURL.resourceValues(forKeys: [.fileSizeKey]))?
         .fileSize ?? Int.max
     guard cached?.quotes == [quote],
+          cached?.savedAt == savedToday,
+          cached?.quotes.first?.fetchedAt == fetchedAt,
           cacheFiles == ["stock-quotes.json"],
           cacheSize == firstCacheSize,
           cacheSize <= StockQuoteCache.maximumBytes
     else {
         fputs("market-data-self-test: bounded cache failed\n", stderr)
-        exit(1)
+        return 1
     }
     let unknownQuote = StockQuote(
         secid: "0.399001",
@@ -556,8 +1028,38 @@ func runMarketDataSelfTest() -> Never {
         changePercent: -0.32,
         volume: 654_321,
         amount: 98_765,
-        fetchedAt: fetchedAt
+        fetchedAt: fetchedAt.addingTimeInterval(60)
     )
+    let visibleConfigurations = orderedMarkets?.stockQuotes ?? []
+    let quotesBySecID = [quote.secid: quote, unknownQuote.secid: unknownQuote]
+    guard let cached,
+          stockQuoteUpdatedAt(
+            configurations: visibleConfigurations,
+            quotesBySecID: Dictionary(
+                uniqueKeysWithValues: cached.quotes.map { ($0.secid, $0) }
+            )
+          ) == fetchedAt,
+          stockQuoteUpdatedAt(
+            configurations: visibleConfigurations,
+            quotesBySecID: quotesBySecID
+          ) == unknownQuote.fetchedAt,
+          stockQuoteUpdatedAt(
+            configurations: visibleConfigurations.filter {
+                $0.secid != unknownQuote.secid
+            },
+            quotesBySecID: quotesBySecID
+          ) == fetchedAt,
+          stockQuoteUpdatedAt(
+            configurations: [],
+            quotesBySecID: quotesBySecID
+          ) == nil,
+          stockQuoteUpdatedAt(
+            configurations: visibleConfigurations,
+            quotesBySecID: [:]
+          ) == nil else {
+        fputs("market-data-self-test: quote timestamp or removed-row timestamp failed\n", stderr)
+        return 1
+    }
     do {
         try cache.save(
             quotes: [quote, unknownQuote],
@@ -565,29 +1067,43 @@ func runMarketDataSelfTest() -> Never {
         )
     } catch {
         fputs("market-data-self-test: unknown cache setup failed: \(error)\n", stderr)
-        exit(1)
+        return 1
     }
     guard cache.load(allowedSecIDs: ["1.000001"])?.quotes == [quote] else {
         fputs("market-data-self-test: unknown cache filtering failed\n", stderr)
-        exit(1)
+        return 1
     }
-    try? Data("{invalid".utf8).write(to: cacheURL, options: .atomic)
+    do {
+        try Data("{invalid".utf8).write(to: cacheURL, options: .atomic)
+    } catch {
+        fputs("market-data-self-test: damaged cache setup failed: \(error)\n", stderr)
+        return 1
+    }
     guard cache.load(allowedSecIDs: ["1.000001"]) == nil else {
         fputs("market-data-self-test: damaged cache handling failed\n", stderr)
-        exit(1)
+        return 1
     }
-    try? Data(
-        repeating: 0,
-        count: StockQuoteCache.maximumBytes + 1
-    ).write(to: cacheURL, options: .atomic)
+    do {
+        try Data(
+            repeating: 0,
+            count: StockQuoteCache.maximumBytes + 1
+        ).write(to: cacheURL, options: .atomic)
+    } catch {
+        fputs("market-data-self-test: oversized cache setup failed: \(error)\n", stderr)
+        return 1
+    }
     guard cache.load(allowedSecIDs: ["1.000001"]) == nil else {
         fputs("market-data-self-test: oversized cache handling failed\n", stderr)
-        exit(1)
+        return 1
     }
-    try? FileManager.default.removeItem(at: cacheDirectory)
 
-    print("market-data-self-test: parser=pass; config=pass; schedule=pass; cache=pass; bounds=pass")
-    exit(0)
+    print(
+        "market-data-self-test: parser=pass; stock-fixtures=pass; "
+            + "crypto-fixtures=pass; deadline=pass; config=pass; schedule=pass; "
+            + "boundaries=12/12; partial-failure=pass; timestamps=pass; "
+            + "cache=pass; bounds=pass"
+    )
+    return 0
 }
 
 func printPanelPlacementOnce(savedStateOnly: Bool = false) -> Never {
@@ -2952,9 +3468,13 @@ private func quotaUIContractChecks() -> [Bool] {
 
 private final class UsageProviderTestTask: HTTPDataTasking {
     private(set) var isCancelled = false
+    private(set) var cancellationCount = 0
+    var onCancel: (() -> Void)?
 
     func cancel() {
         isCancelled = true
+        cancellationCount += 1
+        onCancel?()
     }
 }
 
@@ -2964,7 +3484,9 @@ private final class UsageProviderTestLoader: HTTPDataLoading {
     var statusCode: Int
     var error: Error?
     var completes = true
-    let task = UsageProviderTestTask()
+    private(set) var task = UsageProviderTestTask()
+    private var completions: [(Data?, URLResponse?, Error?) -> Void] = []
+    private var responses: [HTTPURLResponse?] = []
 
     init(data: Data?, statusCode: Int = 200, error: Error? = nil) {
         self.data = data
@@ -2976,17 +3498,28 @@ private final class UsageProviderTestLoader: HTTPDataLoading {
         with request: URLRequest,
         completion: @escaping (Data?, URLResponse?, Error?) -> Void
     ) -> HTTPDataTasking {
+        if !capturedRequests.isEmpty {
+            task = UsageProviderTestTask()
+        }
         capturedRequests.append(request)
-        let response = HTTPURLResponse(
+        completions.append(completion)
+        responses.append(HTTPURLResponse(
             url: request.url!,
             statusCode: statusCode,
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/json"]
-        )
+        ))
         if completes {
-            completion(data, response, error)
+            complete()
         }
         return task
+    }
+
+    // Retain callbacks so tests can replay cancellation and late responses per request.
+    func complete(requestIndex: Int? = nil) {
+        let index = requestIndex ?? (completions.count - 1)
+        guard completions.indices.contains(index) else { return }
+        completions[index](data, responses[index], error)
     }
 }
 

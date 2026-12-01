@@ -103,7 +103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var stockOfflineSecIDs = Set<String>()
     private var stockMarketState: StockMarketDisplayState = .loading
     private var stockActivityTracker = StockActivityTracker()
-    private var lastStockUpdatedAt: Date?
+    private var lastStockUpdatedAt: Date? {
+        stockQuoteUpdatedAt(
+            configurations: enabledStockQuoteConfigurations,
+            quotesBySecID: stockQuotesBySecID
+        )
+    }
     private var stockCacheDirty = false
     private var lastStockCacheWriteAt: Date?
     private var codexConnectionStatus = "disconnected"
@@ -1090,7 +1095,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if !snapshot.quotes.isEmpty {
                 lastStockCacheWriteAt = snapshot.savedAt
-                lastStockUpdatedAt = snapshot.savedAt
                 stockMarketState = .cached
             }
         }
@@ -1101,7 +1105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stockMarketState = .loading
         }
         stockActivityTracker.reset(signature: stockActivitySignature(
-            configurations: configurations
+            configurations: configurations,
+            quotesBySecID: stockQuotesBySecID
         ))
         updateStockPresentations()
         updateExpandedPanelSize()
@@ -1168,11 +1173,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.stockQuotesBySecID[quote.secid] = quote
                         self.stockCachedSecIDs.remove(quote.secid)
                         self.stockOfflineSecIDs.remove(quote.secid)
-                        if self.lastStockUpdatedAt == nil
-                            || quote.fetchedAt > self.lastStockUpdatedAt!
-                        {
-                            self.lastStockUpdatedAt = quote.fetchedAt
-                        }
                     case .failure(let error):
                         self.stockOfflineSecIDs.insert(configuration.secid)
                         fputs(
@@ -1182,10 +1182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
 
                     if self.pendingStockRequestCount == 0 {
-                        self.finishStockRefresh(
-                            period: period,
-                            expectedCount: configurations.count
-                        )
+                        self.finishStockRefresh()
                     } else {
                         self.updateStockPresentations()
                     }
@@ -1197,34 +1194,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func finishStockRefresh(
-        period: StockSessionPeriod,
-        expectedCount: Int
-    ) {
+    private func finishStockRefresh() {
         isRefreshingStockPrices = false
         stockRequestTasks.removeAll()
         let now = Date()
-
-        if stockBatchSuccessCount == 0 {
-            stockMarketState = .offline
-        } else if !period.expectsTrading {
-            stockMarketState = period.displayState
-            stockActivityTracker.reset(
-                signature: stockActivitySignature(
-                    configurations: enabledStockQuoteConfigurations
-                ) ?? stockActivityTracker.lastSignature
-            )
-        } else if stockBatchSuccessCount < expectedCount {
-            stockMarketState = stockActivityTracker.hasObservedActivity
-                ? .trading : .verifying
-        } else if let signature = stockActivitySignature(
-            configurations: enabledStockQuoteConfigurations
-        ) {
-            stockMarketState = stockActivityTracker.observe(
-                signature: signature,
-                at: now
-            )
-        }
+        stockMarketState = stockMarketStateAfterRefresh(
+            successCount: stockBatchSuccessCount,
+            signature: stockActivitySignature(
+                configurations: enabledStockQuoteConfigurations,
+                quotesBySecID: stockQuotesBySecID
+            ),
+            at: now,
+            tracker: &stockActivityTracker
+        )
 
         if stockBatchHadMarketChange {
             markStockCacheDirty()
@@ -1237,18 +1219,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             locationSource: lastLocationSource
         )
         scheduleNextStockRefresh()
-    }
-
-    private func stockActivitySignature(
-        configurations: [StockQuoteConfiguration]
-    ) -> String? {
-        let signatures = configurations.compactMap {
-            stockQuotesBySecID[$0.secid]?.activitySignature
-        }
-        guard signatures.count == configurations.count,
-              !signatures.isEmpty
-        else { return nil }
-        return signatures.joined(separator: "||")
     }
 
     private func cancelStockRequests() {
@@ -1264,12 +1234,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else { return }
 
         let now = Date()
-        var interval = stockMarketState.usesClosedRefreshInterval
-            ? stockClosedRefreshInterval
-            : stockRefreshInterval
-        if let boundary = nextStockSessionBoundary(after: now) {
-            interval = min(interval, max(1, boundary.timeIntervalSince(now)))
-        }
+        let interval = stockRefreshDelay(
+            state: stockMarketState,
+            at: now,
+            activeInterval: stockRefreshInterval,
+            closedInterval: stockClosedRefreshInterval
+        )
         stockRefreshTimer = Timer.scheduledTimer(
             withTimeInterval: interval,
             repeats: false
@@ -1362,4 +1332,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return formatter
     }()
 
+}
+
+func stockActivitySignature(
+    configurations: [StockQuoteConfiguration],
+    quotesBySecID: [String: StockQuote]
+) -> String? {
+    // 失败行保留已有报价，避免部分失败改变签名成员而被误判为行情变化。
+    let signatures = configurations.compactMap {
+        quotesBySecID[$0.secid]?.activitySignature
+    }
+    guard !signatures.isEmpty else { return nil }
+    return signatures.joined(separator: "||")
+}
+
+func stockQuoteUpdatedAt(
+    configurations: [StockQuoteConfiguration],
+    quotesBySecID: [String: StockQuote]
+) -> Date? {
+    configurations.compactMap { quotesBySecID[$0.secid]?.fetchedAt }.max()
+}
+
+func stockMarketStateAfterRefresh(
+    successCount: Int,
+    signature: String?,
+    at date: Date,
+    tracker: inout StockActivityTracker
+) -> StockMarketDisplayState {
+    guard successCount > 0 else { return .offline }
+    let period = stockSessionPeriod(at: date)
+    guard period.expectsTrading else {
+        tracker.reset(signature: signature ?? tracker.lastSignature)
+        return period.displayState
+    }
+    guard let signature else { return .verifying }
+    return tracker.observe(signature: signature, at: date)
+}
+
+func stockRefreshDelay(
+    state: StockMarketDisplayState,
+    at date: Date,
+    activeInterval: TimeInterval,
+    closedInterval: TimeInterval
+) -> TimeInterval {
+    let period = stockSessionPeriod(at: date)
+    let usesClosedInterval = !period.expectsTrading
+        || state == .stale || state == .offline || state == .unconfigured
+    var interval = usesClosedInterval
+        ? closedInterval : activeInterval
+    if let boundary = nextStockSessionBoundary(after: date) {
+        interval = min(interval, max(1, boundary.timeIntervalSince(date)))
+    }
+    return interval
 }

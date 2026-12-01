@@ -262,6 +262,7 @@ enum EastMoneyMarketClientError: LocalizedError, Equatable {
     case missingData(String)
     case invalidQuote(String)
     case responseTooLarge(String)
+    case timedOut(String)
 
     var errorDescription: String? {
         switch self {
@@ -281,6 +282,8 @@ enum EastMoneyMarketClientError: LocalizedError, Equatable {
             return "\(secid) 行情字段格式异常"
         case .responseTooLarge(let secid):
             return "\(secid) 行情响应超过 64 KiB"
+        case .timedOut(let secid):
+            return "\(secid) 行情请求超时"
         }
     }
 }
@@ -289,6 +292,8 @@ final class EastMoneyMarketClient {
     static let maximumResponseBytes = 64 * 1024
 
     private let loader: HTTPDataLoading
+    private let totalTimeout: TimeInterval
+    private let scheduleTimeout: (TimeInterval, @escaping () -> Void) -> Void
 
     init(
         loader: HTTPDataLoading = BoundedURLSessionDataLoader(
@@ -298,9 +303,19 @@ final class EastMoneyMarketClient {
                 "push2delay.eastmoney.com",
             ],
             maximumRedirects: 2
-        )
+        ),
+        totalTimeout: TimeInterval = 8,
+        scheduleTimeout: @escaping (TimeInterval, @escaping () -> Void) -> Void = {
+            delay, action in
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + delay,
+                execute: action
+            )
+        }
     ) {
         self.loader = loader
+        self.totalTimeout = max(0.001, totalTimeout)
+        self.scheduleTimeout = scheduleTimeout
     }
 
     @discardableResult
@@ -316,7 +331,9 @@ final class EastMoneyMarketClient {
             return nil
         }
 
-        return loader.loadData(with: request) { data, response, error in
+        let completionGate = HTTPCompletionGate()
+        let task = loader.loadData(with: request) { data, response, error in
+            guard completionGate.claim() else { return }
             if let error {
                 let mapped: Error = error is HTTPDataLoaderError
                     ? EastMoneyMarketClientError.responseTooLarge(secid)
@@ -344,6 +361,12 @@ final class EastMoneyMarketClient {
             }
             completion(Self.decodeQuote(data: data, secid: secid))
         }
+        scheduleTimeout(totalTimeout) {
+            guard completionGate.claim() else { return }
+            task.cancel()
+            completion(.failure(EastMoneyMarketClientError.timedOut(secid)))
+        }
+        return task
     }
 
     static func request(secid: String) throws -> URLRequest {
@@ -407,7 +430,8 @@ final class EastMoneyMarketClient {
               latest > 0,
               let change = payload.f169.value,
               let changePercent = payload.f170.value,
-              !payload.f57.isEmpty,
+              isValidStockSecID(secid),
+              payload.f57 == String(secid.suffix(6)),
               !payload.f58.isEmpty
         else {
             return .failure(EastMoneyMarketClientError.invalidQuote(secid))
