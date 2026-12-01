@@ -2914,6 +2914,21 @@ func runTaskProgressSelfTest() -> Never {
         hoverView.interactionTarget(at: .zero) == nil,
         repeatedHoverIsBounded,
     ]
+    let clickableKinds: [TaskProgressKind] = [.failed, .running, .reading, .waitingForInput, .completed]
+    for kind in clickableKinds {
+        guard let center = hoverView.taskBallCenter(for: kind),
+              hoverView.interactionTarget(at: center) == .ball(kind),
+              hoverView.hitTest(center) === hoverView,
+              hoverView.interactionTarget(at: center.applying(CGAffineTransform(translationX: 16.1, y: 0))) == nil else {
+            fputs("task ball click hit-test failed: \(kind)\n", stderr)
+            exit(1)
+        }
+        hoverView.prepareTaskBallClickPreview(for: kind, reduceMotion: true)
+    }
+    guard hoverView.taskBallClickAnimationCounts.values.allSatisfy({ $0 == 0 }) else {
+        fputs("reduced-motion ball feedback must be static\n", stderr)
+        exit(1)
+    }
     hoverView.isCollapsed = true
     guard interactionChecks.allSatisfy({ $0 }), hoverView.hoveredInteraction == nil,
           hoverView.interactionAnimationCount == 0,
@@ -3303,6 +3318,69 @@ func runTaskBallAnimationSelfTest() -> Never {
         }.count >= 8
     }) { failures.append("particle-presentation-motion") }
 
+    func checkClickCenters(_ phase: String, times: [Double], wave: Bool, scale: CGFloat) {
+        view.setTaskAnimationsEnabled(false)
+        view.setTaskAnimationsEnabled(true)
+        if wave {
+            let completion = items.first { $0.kind == .completed }!
+            view.applyTaskProgress(result(items), events: [TaskAttentionEvent(
+                taskID: taskAttentionIdentifier(for: completion)!, previousKind: .running, item: completion)])
+        }
+        for kind in kinds { view.playTaskBallClick(for: kind, reduceMotion: false) }
+        guard let root = view.layer else { failures.append("click-center-no-root"); return }
+        let start = CACurrentMediaTime()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        root.speed = 0
+        root.timeOffset = start
+        root.sublayerTransform = CATransform3DMakeScale(scale, scale, 1)
+        for layer in view.taskBallMotionLayers {
+            for key in ["ambient", "entrance", "completionWave"] {
+                if let animation = layer.animation(forKey: key)?.copy() as? CAAnimation {
+                    animation.beginTime = start
+                    layer.add(animation, forKey: key)
+                }
+            }
+        }
+        CATransaction.commit()
+        var centers: [TaskProgressKind: [CGPoint]] = [:]
+        for time in times {
+            root.timeOffset = start + time
+            settle(0.035)
+            let geometry = view.taskBallClickPresentationCenters
+            for kind in kinds {
+                guard let sample = geometry[kind], sample.rings.count == 2,
+                      sample.origins.count == 14 else {
+                    failures.append("click-center-missing-\(phase)-\(kind.rawValue)")
+                    continue
+                }
+                centers[kind, default: []].append(sample.ball)
+                let ringError = sample.rings.map { hypot($0.x - sample.ball.x, $0.y - sample.ball.y) }.max()!
+                let originError = sample.origins.map { hypot($0.x - sample.ball.x, $0.y - sample.ball.y) }.max()!
+                print(String(format: "click-center: %@ %@ scale=%.2f t=%.3f ring=%.4fpt origin=%.4fpt",
+                             phase, kind.rawValue, scale, time, ringError, originError))
+                if max(ringError, originError) > 0.5 {
+                    failures.append("click-center-\(phase)-\(kind.rawValue)-\(time)")
+                }
+            }
+        }
+        for kind in wave ? kinds.filter({ $0 != .completed }) : [.running, .failed] {
+            let samples = centers[kind, default: []]
+            let displacement = samples.flatMap { first in samples.map { hypot($0.x - first.x, $0.y - first.y) } }.max() ?? 0
+            print(String(format: "click-motion: %@ %@ scale=%.2f displacement=%.4fpt", phase, kind.rawValue, scale, displacement))
+            if displacement < 0.5 { failures.append("click-center-no-motion-\(phase)-\(kind.rawValue)") }
+        }
+        root.speed = 1
+        root.timeOffset = 0
+        root.sublayerTransform = CATransform3DIdentity
+        view.setTaskAnimationsEnabled(false)
+        view.setTaskAnimationsEnabled(true)
+        settle(0.05)
+    }
+    checkClickCenters("ambient", times: [0.02, 0.248, 0.496, 0.75, 1.05], wave: false, scale: 1)
+    checkClickCenters("completion-wave", times: [0.02, 0.16, 0.28, 0.40, 0.55, 0.70, 1.05], wave: true, scale: 1)
+    checkClickCenters("scaled-wave", times: [0.02, 0.16, 0.28, 0.40, 0.55, 0.70, 1.05], wave: true, scale: 1.25)
+
     let interactionBody = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
                                  width: size.width - panelHorizontalCanvasInset * 2,
                                  height: size.height - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
@@ -3325,6 +3403,100 @@ func runTaskBallAnimationSelfTest() -> Never {
         failures.append("interaction-click")
     }
 
+    func clickBall(_ kind: TaskProgressKind) {
+        guard let center = view.taskBallCenter(for: kind),
+              let click = NSEvent.mouseEvent(
+                with: .leftMouseDown, location: view.convert(center, to: nil),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil,
+                eventNumber: 2, clickCount: 1, pressure: 1
+              ) else {
+            failures.append("ball-click-event-\(kind.rawValue)")
+            return
+        }
+        view.mouseDown(with: click)
+    }
+    func layerCount(_ layer: CALayer?) -> Int {
+        guard let layer else { return 0 }
+        return 1 + (layer.sublayers ?? []).map { layerCount($0) }.reduce(0, +)
+    }
+    let clickLayerCount = layerCount(view.layer)
+    for kind in kinds { clickBall(kind) }
+    if view.activeTaskBallClicks != Set(kinds)
+        || !kinds.allSatisfy({ view.taskBallClickAnimationCounts[$0] == 16 }) {
+        failures.append("five-ball-click-feedback")
+    }
+    settle(0.25)
+    let clickOpacities = view.taskBallClickOpacities
+    settle(0.25)
+    if !kinds.allSatisfy({ clickOpacities[$0, default: 0] > 0.1
+        && abs(view.taskBallClickOpacities[$0, default: 0] - clickOpacities[$0, default: 0]) > 0.01 }) {
+        failures.append("ball-click-presentation-not-moving")
+    }
+    for _ in 0..<100 { clickBall(.running) }
+    if layerCount(view.layer) != clickLayerCount
+        || view.taskBallClickAnimationCounts[.running] != 16 || openedTasks != 1 {
+        failures.append("ball-click-bounded-no-navigation")
+    }
+    settle(0.65)
+    if view.activeTaskBallClicks != [.running]
+        || view.taskBallClickAnimationCounts[.running] != 16 {
+        failures.append("ball-click-stale-deadline")
+    }
+    settle(0.55)
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("ball-click-deadline")
+    }
+    clickBall(.failed)
+    view.isHidden = true
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("ball-click-hidden-cleanup")
+    }
+    view.isHidden = false
+    settle(0.1)
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-no-replay") }
+    for kind in kinds { view.playTaskBallClick(for: kind, reduceMotion: true) }
+    settle(0.1)
+    if view.activeTaskBallClicks != Set(kinds)
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 })
+        || !kinds.allSatisfy({ view.taskBallClickOpacities[$0, default: 0] > 0.1 }) {
+        failures.append("ball-click-reduced-static")
+    }
+    settle(0.25)
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickOpacities.values.contains(where: { $0 > 0 }) {
+        failures.append("ball-click-reduced-deadline")
+    }
+    clickBall(.reading)
+    NSWorkspace.shared.notificationCenter.post(
+        name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("ball-click-accessibility-change-cleanup")
+    }
+    let accessibleBalls = view.subviews.flatMap { [$0] + $0.subviews }
+        .filter { $0.accessibilityRole() == .button }
+    if accessibleBalls.count != 5 || !accessibleBalls.allSatisfy({ $0.accessibilityPerformPress() })
+        || view.activeTaskBallClicks != Set(kinds) {
+        failures.append("ball-click-accessibility-press")
+    }
+    view.reloadPanelConfiguration()
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-config-cleanup") }
+    clickBall(.failed)
+    window.orderOut(nil)
+    // Deliver the visibility notification deterministically in this manual event loop.
+    NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+    settle(0.1)
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("ball-click-occlusion-cleanup")
+    }
+    window.orderFrontRegardless()
+    settle(0.15)
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-window-no-replay") }
+
     let completion = items.first { $0.kind == .completed }!
     let event = TaskAttentionEvent(taskID: taskAttentionIdentifier(for: completion)!,
                                    previousKind: .running, item: completion)
@@ -3332,32 +3504,47 @@ func runTaskBallAnimationSelfTest() -> Never {
     let celebrationStart = CACurrentMediaTime()
     settle(0.2)
     if !view.isTaskCelebrationActive { failures.append("celebration-start") }
+    clickBall(.completed)
     let extraRunning = TaskProgressItem(title: "第二个执行任务", kind: .running,
                                         startedAt: Date(), taskID: "animation-extra")
     view.applyTaskProgress(result(items + [extraRunning]), events: [event])
     if !view.isTaskCelebrationActive { failures.append("celebration-interrupted") }
+    settle(1.2)
+    if !view.isTaskCelebrationActive || !view.activeTaskBallClicks.isEmpty {
+        failures.append("ball-click-interferes-with-celebration")
+    }
+    settle(max(0, 9.7 - (CACurrentMediaTime() - celebrationStart)))
+    if !view.isTaskCelebrationActive { failures.append("celebration-ended-early") }
     settle(max(0, 10.1 - (CACurrentMediaTime() - celebrationStart)))
     if view.isTaskCelebrationActive { failures.append("celebration-deadline") }
 
+    clickBall(.running)
     view.isCollapsed = true
     if view.hoveredInteraction != nil || view.interactionAnimationCount != 0 {
         failures.append("interaction-cleanup")
     }
-    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 })
+        || view.taskBallMotionLayers.contains(where: { !($0.animationKeys() ?? []).isEmpty }) {
         failures.append("collapse-cleanup")
+    }
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-collapse-cleanup") }
+    if accessibleBalls.contains(where: { $0.accessibilityPerformPress() }) {
+        failures.append("ball-click-collapsed-accessibility")
     }
     view.isCollapsed = false
     settle(0.1)
     if view.isTaskCelebrationActive { failures.append("historical-celebration-replay") }
     view.applyTaskProgress(result([]))
-    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 })
+        || view.taskBallMotionLayers.contains(where: { !($0.animationKeys() ?? []).isEmpty }) {
         failures.append("task-removal-cleanup")
     }
     view.applyTaskProgress(result(items))
     view.setTaskAnimationsEnabled(false)
     window.orderOut(nil)
     settle(0.15)
-    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 })
+        || view.taskBallMotionLayers.contains(where: { !($0.animationKeys() ?? []).isEmpty }) {
         failures.append("hidden-window-cleanup")
     }
     window.close()
@@ -3365,7 +3552,7 @@ func runTaskBallAnimationSelfTest() -> Never {
         fputs("task-ball-animation-self-test: failed: \(failures.joined(separator: ", "))\n", stderr)
         exit(1)
     }
-    print("task-ball-animation-self-test: passed; concurrent=5/5; presentation=5/5; particles=4/4; interaction=pass; celebration=10s; cleanup=pass")
+    print("task-ball-animation-self-test: passed; concurrent=5/5; presentation=5/5; particles=4/4; interaction=pass; ball-click=5/5; click-replay=bounded; click-deadline=1.1s; celebration=10s; cleanup=pass")
     exit(0)
 }
 
@@ -4271,7 +4458,8 @@ func renderPreviewOnce(
     taskMode: PreviewTaskMode,
     reduceMotion: Bool = false,
     hoverInteraction: Bool = false,
-    scrollOffset: CGFloat = 0
+    scrollOffset: CGFloat = 0,
+    clickedBall: TaskProgressKind? = nil
 ) -> Never {
     // 离屏创建 NSView 并缓存到位图，不需要真正显示窗口即可生成 UI 预览 PNG。
     let previewTaskItems: [TaskProgressItem]
@@ -4433,6 +4621,9 @@ func renderPreviewOnce(
                             at: CGPoint(x: firstRow.midX, y: firstRow.midY))
     }
     view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion)
+    if let clickedBall {
+        view.prepareTaskBallClickPreview(for: clickedBall, reduceMotion: reduceMotion)
+    }
     if hoverInteraction {
         let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
                           width: previewSize.width - panelHorizontalCanvasInset * 2,
