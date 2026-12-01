@@ -1228,8 +1228,10 @@ func runPlacementSelfTest() -> Never {
     ]
 
     for test in cases {
+        // Preserve headroom at the original 14pt fixture position for any configured gap.
+        let petRect = test.petRect.offsetBy(dx: 0, dy: 14 - panelPetGap)
         let placement = panelPlacement(
-            petVisibleRect: test.petRect,
+            petVisibleRect: petRect,
             panelSize: test.panelSize,
             screenVisibleFrame: test.screenRect
         )
@@ -1245,11 +1247,13 @@ func runPlacementSelfTest() -> Never {
 
     let primaryScreen = NSRect(x: 0, y: 0, width: 1_512, height: 982)
     let secondaryScreen = NSRect(x: -1_920, y: -98, width: 1_920, height: 1_080)
+    // Keep the unclamped origin at 680, exactly 7pt above the screen limit.
+    let clampedPetY = 514 - panelPetGap
     let clampedCases: [(test: TestCase, expectedOrigin: NSPoint)] = [
         (
             TestCase(
                 name: "tall-panel-primary-screen",
-                petRect: NSRect(x: 1_110, y: 500, width: 163, height: 170),
+                petRect: NSRect(x: 1_110, y: clampedPetY, width: 163, height: 170),
                 panelSize: NSSize(width: 232, height: 301),
                 screenRect: primaryScreen
             ),
@@ -1258,7 +1262,7 @@ func runPlacementSelfTest() -> Never {
         (
             TestCase(
                 name: "tall-panel-negative-origin",
-                petRect: NSRect(x: -554, y: 500, width: 163, height: 170),
+                petRect: NSRect(x: -554, y: clampedPetY, width: 163, height: 170),
                 panelSize: NSSize(width: 232, height: 301),
                 screenRect: secondaryScreen
             ),
@@ -1278,8 +1282,7 @@ func runPlacementSelfTest() -> Never {
               placement.pointerCenterX == 116,
               abs(placement.centerError) <= 0.01,
               placement.actualGap == frame.minY + pointerTipBottomInset - test.petRect.maxY,
-              placement.actualGap > 0,
-              placement.actualGap < panelPetGap else {
+              abs(placement.actualGap - (panelPetGap - 7)) <= 0.01 else {
             fputs("\(test.name): expected origin=\(expectedOrigin) and 8pt screen margin, got \(placement)\n", stderr)
             exit(1)
         }
@@ -1357,7 +1360,7 @@ func runPlacementSelfTest() -> Never {
         exit(1)
     }
 
-    print("placement-self-test: 13/13 passed; standalone=3/3; legacy-state=pass; compact-state=pass; anchor-state=pass; self-window=pass; gap=14.0; centerError=0.0; screen-clamp=2/2")
+    print("placement-self-test: 13/13 passed; standalone=3/3; legacy-state=pass; compact-state=pass; anchor-state=pass; self-window=pass; gap=\(String(format: "%.1f", panelPetGap)); centerError=0.0; screen-clamp=2/2")
     exit(0)
 }
 
