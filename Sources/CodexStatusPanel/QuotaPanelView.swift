@@ -925,20 +925,38 @@ private final class TaskCompletionCelebrationView: NSView {
     private var reducedMotionHaloVisible = false
     private var cycleDuration = taskCompletionCelebrationProfile.cycleDuration
     private var cycleCount = taskCompletionCelebrationProfile.cycleCount
+    private var clickDetailLayers: [CAShapeLayer] = []
 
     var animationCount: Int {
-        ([innerRingLayer, outerRingLayer] + particleLayers).reduce(0) {
+        ([innerRingLayer, outerRingLayer] + particleLayers + clickDetailLayers).reduce(0) {
             $0 + ($1.animationKeys()?.count ?? 0)
         }
     }
 
     var visibleOpacity: Float {
-        innerRingLayer.presentation()?.opacity ?? innerRingLayer.opacity
+        ([innerRingLayer, outerRingLayer] + particleLayers + clickDetailLayers).map {
+            $0.presentation()?.opacity ?? $0.opacity
+        }.max() ?? 0
     }
 
-    func presentationCenters(in root: CALayer) -> (rings: [CGPoint], origins: [CGPoint])? {
+    var finiteClickAnimations: Bool {
+        let animations = ([innerRingLayer, outerRingLayer] + particleLayers + clickDetailLayers).flatMap { target in
+            (target.animationKeys() ?? []).compactMap { target.animation(forKey: $0) }
+        }
+        return animations.count == 13 && animations.allSatisfy {
+            guard $0.duration == 1.1, $0.repeatCount == 0, !$0.autoreverses,
+                  $0.isRemovedOnCompletion, let group = $0 as? CAAnimationGroup,
+                  let fade = group.animations?.compactMap({ $0 as? CAKeyframeAnimation })
+                    .first(where: { $0.keyPath == "opacity" }),
+                  let values = fade.values as? [NSNumber] else { return false }
+            return values.first?.doubleValue == 0 && values.last?.doubleValue == 0
+                && values.allSatisfy { (0...1).contains($0.doubleValue) }
+        }
+    }
+
+    func presentationCenters(in root: CALayer) -> (rings: [CGPoint], origins: [CGPoint], circleDeltas: [CGFloat])? {
         guard let presentation = layer?.presentation() else { return nil }
-        let rings = [innerRingLayer, outerRingLayer].compactMap { ring -> CGPoint? in
+        let rings = ([innerRingLayer, outerRingLayer] + clickDetailLayers).compactMap { ring -> CGPoint? in
             guard let actual = ring.presentation() else { return nil }
             return actual.convert(CGPoint(x: actual.bounds.midX, y: actual.bounds.midY), to: root)
         }
@@ -949,20 +967,48 @@ private final class TaskCompletionCelebrationView: NSView {
                   let origin = (position.values?.first as? NSValue)?.pointValue else { return nil }
             return presentation.convert(origin, to: root)
         }
-        return (rings, origins)
+        let circleDeltas = [innerRingLayer, outerRingLayer].compactMap { ring -> CGFloat? in
+            guard let actual = ring.presentation() else { return nil }
+            let bounds = actual.bounds
+            let left = actual.convert(CGPoint(x: bounds.minX, y: bounds.midY), to: root)
+            let right = actual.convert(CGPoint(x: bounds.maxX, y: bounds.midY), to: root)
+            let top = actual.convert(CGPoint(x: bounds.midX, y: bounds.minY), to: root)
+            let bottom = actual.convert(CGPoint(x: bounds.midX, y: bounds.maxY), to: root)
+            return abs(hypot(right.x - left.x, right.y - left.y) - hypot(bottom.x - top.x, bottom.y - top.y))
+        }
+        return (rings, origins, circleDeltas)
     }
 
     func setTint(_ color: NSColor) {
+        // Only click hosts opt in; the independent ten-second celebration stays unchanged.
+        if clickDetailLayers.isEmpty {
+            for _ in 0..<3 {
+                let detail = CAShapeLayer()
+                configureRingLayer(detail, color: color, lineWidth: 1)
+                detail.lineCap = .round
+                detail.shadowRadius = 1.2
+                layer?.addSublayer(detail)
+                clickDetailLayers.append(detail)
+            }
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for ring in [innerRingLayer, outerRingLayer] {
+        for ring in [innerRingLayer, outerRingLayer] + clickDetailLayers {
             ring.strokeColor = color.cgColor
             ring.shadowColor = color.cgColor
         }
-        for particle in particleLayers {
+        for (index, particle) in particleLayers.enumerated() {
             particle.backgroundColor = color.cgColor
             particle.shadowColor = color.cgColor
+            particle.bounds.size = CGSize(width: 3.8, height: 1.3)
+            particle.cornerRadius = 0.65
+            particle.shadowRadius = 1
+            particle.transform = CATransform3DMakeRotation(CGFloat(index) * .pi / 4, 0, 0, 1)
         }
+        innerRingLayer.lineWidth = 0.9
+        outerRingLayer.lineWidth = 0.7
+        innerRingLayer.shadowRadius = 1.2
+        outerRingLayer.shadowRadius = 1.2
         CATransaction.commit()
     }
 
@@ -1002,6 +1048,31 @@ private final class TaskCompletionCelebrationView: NSView {
             outerRingLayer,
             diameter: taskCompletionRingDiameters[1]
         )
+        for (index, detail) in clickDetailLayers.enumerated() {
+            configureRingGeometry(detail, diameter: 46)
+            let path = CGMutablePath()
+            let center = CGPoint(x: 23, y: 23)
+            if index == 0 {
+                for tick in 0..<12 {
+                    let angle = CGFloat(tick) * .pi / 6
+                    let inner: CGFloat = tick.isMultiple(of: 3) ? 20 : 21
+                    path.move(to: CGPoint(x: center.x + cos(angle) * inner,
+                                          y: center.y + sin(angle) * inner))
+                    path.addLine(to: CGPoint(x: center.x + cos(angle) * 22,
+                                             y: center.y + sin(angle) * 22))
+                }
+            } else {
+                let radius: CGFloat = index == 1 ? 18.5 : 16.5
+                for segment in 0..<4 {
+                    let angle = CGFloat(segment) * .pi / 2 + (index == 1 ? 0 : .pi / 4)
+                    path.move(to: CGPoint(x: center.x + cos(angle) * radius,
+                                          y: center.y + sin(angle) * radius))
+                    path.addArc(center: center, radius: radius, startAngle: angle,
+                                endAngle: angle + .pi * 0.28, clockwise: false)
+                }
+            }
+            detail.path = path
+        }
         for (index, particleLayer) in particleLayers.enumerated() {
             let vector = taskCompletionParticleVectors[index]
             particleLayer.position = CGPoint(
@@ -1017,6 +1088,11 @@ private final class TaskCompletionCelebrationView: NSView {
         stopAnimations()
         cycleDuration = singleCycle ? 1.1 : taskCompletionCelebrationProfile.cycleDuration
         cycleCount = singleCycle ? 1 : taskCompletionCelebrationProfile.cycleCount
+
+        if singleCycle {
+            animateClick(startTime: startTime)
+            return
+        }
 
         animateRing(
             innerRingLayer,
@@ -1060,9 +1136,14 @@ private final class TaskCompletionCelebrationView: NSView {
         CATransaction.commit()
     }
 
-    func preparePreviewFrame(visible: Bool) {
+    func preparePreviewFrame(visible: Bool, clickTime: Double = 0.38) {
         stopAnimations()
         guard visible else { return }
+
+        if !clickDetailLayers.isEmpty {
+            animateClick(startTime: 0, previewTime: clickTime)
+            return
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1086,6 +1167,7 @@ private final class TaskCompletionCelebrationView: NSView {
         reducedMotionHaloVisible = false
         innerRingLayer.removeAllAnimations()
         outerRingLayer.removeAllAnimations()
+        clickDetailLayers.forEach { $0.removeAllAnimations() }
         particleLayers.forEach { $0.removeAllAnimations() }
 
         CATransaction.begin()
@@ -1094,6 +1176,10 @@ private final class TaskCompletionCelebrationView: NSView {
         outerRingLayer.opacity = 0
         innerRingLayer.transform = CATransform3DIdentity
         outerRingLayer.transform = CATransform3DIdentity
+        for detail in clickDetailLayers {
+            detail.opacity = 0
+            detail.transform = CATransform3DIdentity
+        }
         for (index, particleLayer) in particleLayers.enumerated() {
             let vector = taskCompletionParticleVectors[index]
             particleLayer.opacity = 0
@@ -1102,6 +1188,91 @@ private final class TaskCompletionCelebrationView: NSView {
                 y: celebrationCenter.y + vector.y
             )
             particleLayer.transform = CATransform3DIdentity
+        }
+        CATransaction.commit()
+    }
+
+    private func animateClick(startTime: CFTimeInterval, previewTime: Double? = nil) {
+        // Preview samples the same linear keyframes as Core Animation, not a separate illustration.
+        func sample(_ values: [CGFloat], _ times: [Double]) -> CGFloat {
+            let time = min(1, max(0, (previewTime ?? 0) / 1.1))
+            guard let end = times.indices.dropFirst().first(where: { time <= times[$0] }) else {
+                return values.last!
+            }
+            let progress = CGFloat((time - times[end - 1]) / (times[end] - times[end - 1]))
+            return values[end - 1] + (values[end] - values[end - 1]) * progress
+        }
+        func keyframe(_ key: String, _ values: [CGFloat], _ times: [Double]) -> CAKeyframeAnimation {
+            let animation = CAKeyframeAnimation(keyPath: key)
+            animation.values = values.map { NSNumber(value: Double($0)) }
+            animation.keyTimes = times.map { NSNumber(value: $0) }
+            animation.duration = 1.1
+            animation.calculationMode = .linear
+            return animation
+        }
+        func apply(_ target: CALayer, _ frames: [CAKeyframeAnimation]) {
+            if previewTime != nil {
+                for frame in frames {
+                    let values = frame.values!.map { CGFloat(truncating: $0 as! NSNumber) }
+                    target.setValue(sample(values, frame.keyTimes!.map(\.doubleValue)), forKeyPath: frame.keyPath!)
+                }
+            } else {
+                let group = CAAnimationGroup()
+                group.animations = frames
+                group.beginTime = startTime
+                group.duration = 1.1
+                target.add(group, forKey: "clickPulse")
+            }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, ring) in [innerRingLayer, outerRingLayer].enumerated() {
+            let release = index == 0 ? 0.15 : 0.31
+            let peak = release + 0.09
+            apply(ring, [
+                keyframe("transform.scale", [0.96, 0.84, 1.02, index == 0 ? 1.43 : 1.23, index == 0 ? 1.43 : 1.23],
+                         [0, release, peak, 0.84, 1]),
+                keyframe("opacity", [0, 0.2, index == 0 ? 0.78 : 0.56, 0.28, 0, 0],
+                         [0, release, peak, 0.62, 0.88, 1]),
+            ])
+        }
+        for (index, detail) in clickDetailLayers.enumerated() {
+            let direction: CGFloat = index == 2 ? -1 : 1
+            apply(detail, [
+                keyframe("transform.rotation.z", [0, direction * 0.12, direction * 0.78, direction * 1.12],
+                         [0, 0.15, 0.6, 1]),
+                keyframe("transform.scale", [1.04, 0.88, 1, 1], [0, 0.15, 0.32, 1]),
+                keyframe("opacity", [0, 0.9, 0.82, 0.36, 0, 0], [0, 0.14, 0.32, 0.64, 0.94, 1]),
+            ])
+        }
+        for (index, particle) in particleLayers.prefix(8).enumerated() {
+            let angle = CGFloat(index) * .pi / 4 + .pi / 8
+            let middleAngle = angle - 0.10
+            let delay = 0.20 + Double(index % 2) * 0.08
+            particle.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
+            let x = [celebrationCenter.x, celebrationCenter.x,
+                     celebrationCenter.x + cos(middleAngle) * 17.5,
+                     celebrationCenter.x + cos(angle) * 23, celebrationCenter.x + cos(angle) * 23]
+            let y = [celebrationCenter.y, celebrationCenter.y,
+                     celebrationCenter.y + sin(middleAngle) * 17.5,
+                     celebrationCenter.y + sin(angle) * 23, celebrationCenter.y + sin(angle) * 23]
+            let times = [0, delay, delay + 0.18, 0.84, 1]
+            let position = CAKeyframeAnimation(keyPath: "position")
+            position.values = zip(x, y).map { NSValue(point: CGPoint(x: $0.0, y: $0.1)) }
+            position.keyTimes = times.map { NSNumber(value: $0) }
+            position.duration = 1.1
+            let opacity = keyframe("opacity", [0, 0, 0.9, 0.46, 0, 0],
+                                   [0, delay, delay + 0.15, 0.65, 0.88, 1])
+            if previewTime != nil {
+                particle.position = CGPoint(x: sample(x, times), y: sample(y, times))
+                particle.opacity = Float(sample([0, 0, 0.9, 0.46, 0, 0], [0, delay, delay + 0.15, 0.65, 0.88, 1]))
+            } else {
+                let group = CAAnimationGroup()
+                group.animations = [position, opacity]
+                group.beginTime = startTime
+                group.duration = 1.1
+                particle.add(group, forKey: "celebration")
+            }
         }
         CATransaction.commit()
     }
@@ -1569,7 +1740,10 @@ final class QuotaPanelView: NSView {
         let previousOffset = taskScroll.offset
         let changed = items != taskListItems
         taskListItems = items
-        if changed { stopTaskScrolling() }
+        if changed {
+            stopTaskScrolling()
+            stopTaskBallClicks()
+        }
         taskProgress = .displaying(Array(taskListItems.dropFirst(taskRowOffset)))
         if previousRenderedItems != renderedTaskItems || previousOffset != taskScroll.offset {
             needsDisplay = true
@@ -1648,18 +1822,19 @@ final class QuotaPanelView: NSView {
     var taskBallClickOpacities: [TaskProgressKind: Float] {
         taskBallClickViews.mapValues(\.visibleOpacity)
     }
+    var taskBallClicksAreFinite: Bool { taskBallClickViews.values.allSatisfy(\.finiteClickAnimations) }
 
     var taskBallMotionLayers: [CALayer] {
         taskBallViews.values.flatMap { [$0.layer, $0.motionLayer].compactMap { $0 } }
     }
 
-    var taskBallClickPresentationCenters: [TaskProgressKind: (ball: CGPoint, rings: [CGPoint], origins: [CGPoint])] {
+    var taskBallClickPresentationCenters: [TaskProgressKind: (ball: CGPoint, rings: [CGPoint], origins: [CGPoint], circleDeltas: [CGFloat])] {
         guard let root = layer?.presentation() else { return [:] }
-        var centers: [TaskProgressKind: (ball: CGPoint, rings: [CGPoint], origins: [CGPoint])] = [:]
+        var centers: [TaskProgressKind: (ball: CGPoint, rings: [CGPoint], origins: [CGPoint], circleDeltas: [CGFloat])] = [:]
         for (kind, ball) in taskBallViews {
             guard let center = ball.presentationCenter(in: root),
                   let effect = taskBallClickViews[kind]?.presentationCenters(in: root) else { continue }
-            centers[kind] = (center, effect.rings, effect.origins)
+            centers[kind] = (center, effect.rings, effect.origins, effect.circleDeltas)
         }
         return centers
     }
@@ -1668,10 +1843,10 @@ final class QuotaPanelView: NSView {
         taskBallViews[kind]?.visualCenter(convertedTo: self)
     }
 
-    func prepareTaskBallClickPreview(for kind: TaskProgressKind, reduceMotion: Bool) {
+    func prepareTaskBallClickPreview(for kind: TaskProgressKind, reduceMotion: Bool, time: Double = 0.38) {
         guard !isCollapsed, usesLayeredTaskBalls, let effect = taskBallClickViews[kind] else { return }
         if reduceMotion { effect.setReducedMotionHaloVisible(true) }
-        else { effect.preparePreviewFrame(visible: true) }
+        else { effect.preparePreviewFrame(visible: true, clickTime: time) }
     }
 
     private var canInteractWithTaskBalls: Bool {

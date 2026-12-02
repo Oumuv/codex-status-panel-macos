@@ -222,6 +222,16 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
         }
         clickedBall = kind
     }
+    var clickTime = 0.38
+    if let flag = CommandLine.arguments.firstIndex(of: "--preview-ball-click-time") {
+        guard clickedBall != nil, CommandLine.arguments.indices.contains(flag + 1),
+              let value = Double(CommandLine.arguments[flag + 1]), value.isFinite,
+              (0...1.1).contains(value) else {
+            fputs("--preview-ball-click-time requires a clicked ball and seconds in 0...1.1\n", stderr)
+            exit(1)
+        }
+        clickTime = value
+    }
     renderPreviewOnce(
         to: CommandLine.arguments[previewFlag + 1],
         collapsed: CommandLine.arguments.contains("--collapsed"),
@@ -230,7 +240,8 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
         reduceMotion: CommandLine.arguments.contains("--preview-reduce-motion"),
         hoverInteraction: CommandLine.arguments.contains("--preview-hover"),
         scrollOffset: scrollOffset,
-        clickedBall: clickedBall
+        clickedBall: clickedBall,
+        clickTime: clickTime
     )
 }
 

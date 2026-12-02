@@ -5,7 +5,7 @@ ROOT="${0:A:h:h}"
 BIN="${1:-$ROOT/build/Codex 状态面板.app/Contents/MacOS/CodexStatusPanel}"
 ASSET="$ROOT/Resources/05-green.png"
 VERIFIER="$ROOT/scripts/verify-task-animation-visual.swift"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/codex-status-panel-visual.XXXXXX")"
+TMP_DIR="$(mktemp -d "$ROOT/build/task-animation-visual.XXXXXX")"
 trap '/bin/rm -rf "$TMP_DIR"' EXIT
 
 if [[ ! -x "$BIN" ]]; then
@@ -14,7 +14,15 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 PREVIEW="$TMP_DIR/completed.png"
-export CODEX_STATUS_PANEL_CONFIG="$ROOT/Resources/default-panel-config.json"
+mkdir -p "$TMP_DIR/home" "$TMP_DIR/tmp" "$TMP_DIR/codex" "$TMP_DIR/pi"
+export HOME="$TMP_DIR/home" ZDOTDIR="$TMP_DIR/home" TMPDIR="$TMP_DIR/tmp/"
+export CODEX_HOME="$TMP_DIR/codex" CODEX_STATUS_PANEL_PI_STATE_DIR="$TMP_DIR/pi"
+export CODEX_STATUS_PANEL_STATE_FILE="$TMP_DIR/state.json" CODEX_PANEL_STATE_FILE="$TMP_DIR/state.json"
+export CODEX_STATUS_PANEL_HEALTH_FILE="$TMP_DIR/health.json" CODEX_PANEL_HEALTH_FILE="$TMP_DIR/health.json"
+export CODEX_STATUS_PANEL_TASK_ROLLOUT_FILE="$TMP_DIR/none.jsonl"
+unset CODEX_PANEL_CONFIG CODEX_STATUS_PANEL_SHOW_MARKET_PRICES CODEX_STATUS_PANEL_SHOW_STOCK_PRICES CODEX_BIN
+/bin/cp "$ROOT/Resources/default-panel-config.json" "$TMP_DIR/panel-config.json"
+export CODEX_STATUS_PANEL_CONFIG="$TMP_DIR/panel-config.json"
 "$BIN" --render-preview "$PREVIEW" --preview-task completed >/dev/null
 
 /usr/bin/xcrun swift "$VERIFIER" \
@@ -49,6 +57,20 @@ for MOTION in normal reduced; do
       --reference-preview "$REFERENCE_PREVIEW" --click-kind "${KIND/waitingForInput/waiting}"
   done
 done
+
+for TIME in 0 1.1; do
+  "$BIN" --render-preview "$TMP_DIR/click-endpoint-$TIME.png" --preview-task idle \
+    --preview-ball-click running --preview-ball-click-time "$TIME" >/dev/null
+  /usr/bin/cmp "$REFERENCE_PREVIEW" "$TMP_DIR/click-endpoint-$TIME.png"
+done
+for TIME in NaN -0.1 1.2; do
+  if "$BIN" --render-preview "$TMP_DIR/invalid-time.png" --preview-task idle \
+    --preview-ball-click running --preview-ball-click-time "$TIME" >/dev/null 2>&1; then
+    echo "点击预览接受了无效时间：$TIME" >&2
+    exit 1
+  fi
+done
+echo "click_phase_checks: passed; endpoints=transparent; invalid-times=rejected"
 
 if /usr/bin/xcrun swift "$VERIFIER" --asset "$ASSET" --preview "$REFERENCE_PREVIEW" \
   --reference-preview "$REFERENCE_PREVIEW" --click-kind running >/dev/null 2>&1; then

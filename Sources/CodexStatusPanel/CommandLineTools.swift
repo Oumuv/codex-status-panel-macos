@@ -3478,17 +3478,18 @@ func runTaskBallAnimationSelfTest() -> Never {
             settle(0.035)
             let geometry = view.taskBallClickPresentationCenters
             for kind in kinds {
-                guard let sample = geometry[kind], sample.rings.count == 2,
-                      sample.origins.count == 14 else {
+                guard let sample = geometry[kind], sample.rings.count == 5,
+                      sample.origins.count == 8 else {
                     failures.append("click-center-missing-\(phase)-\(kind.rawValue)")
                     continue
                 }
                 centers[kind, default: []].append(sample.ball)
                 let ringError = sample.rings.map { hypot($0.x - sample.ball.x, $0.y - sample.ball.y) }.max()!
                 let originError = sample.origins.map { hypot($0.x - sample.ball.x, $0.y - sample.ball.y) }.max()!
-                print(String(format: "click-center: %@ %@ scale=%.2f t=%.3f ring=%.4fpt origin=%.4fpt",
-                             phase, kind.rawValue, scale, time, ringError, originError))
-                if max(ringError, originError) > 0.5 {
+                let circleDelta = sample.circleDeltas.max() ?? .infinity
+                print(String(format: "click-center: %@ %@ scale=%.2f t=%.3f ring=%.4fpt origin=%.4fpt circle=%.4fpt",
+                             phase, kind.rawValue, scale, time, ringError, originError, circleDelta))
+                if max(ringError, originError, circleDelta) > 0.5 || sample.circleDeltas.count != 2 {
                     failures.append("click-center-\(phase)-\(kind.rawValue)-\(time)")
                 }
             }
@@ -3552,7 +3553,8 @@ func runTaskBallAnimationSelfTest() -> Never {
     let clickLayerCount = layerCount(view.layer)
     for kind in kinds { clickBall(kind) }
     if view.activeTaskBallClicks != Set(kinds)
-        || !kinds.allSatisfy({ view.taskBallClickAnimationCounts[$0] == 16 }) {
+        || !kinds.allSatisfy({ view.taskBallClickAnimationCounts[$0] == 13 })
+        || !view.taskBallClicksAreFinite {
         failures.append("five-ball-click-feedback")
     }
     settle(0.25)
@@ -3564,12 +3566,12 @@ func runTaskBallAnimationSelfTest() -> Never {
     }
     for _ in 0..<100 { clickBall(.running) }
     if layerCount(view.layer) != clickLayerCount
-        || view.taskBallClickAnimationCounts[.running] != 16 || openedTasks != 1 {
+        || view.taskBallClickAnimationCounts[.running] != 13 || openedTasks != 1 {
         failures.append("ball-click-bounded-no-navigation")
     }
     settle(0.65)
     if view.activeTaskBallClicks != [.running]
-        || view.taskBallClickAnimationCounts[.running] != 16 {
+        || view.taskBallClickAnimationCounts[.running] != 13 {
         failures.append("ball-click-stale-deadline")
     }
     settle(0.55)
@@ -3638,6 +3640,7 @@ func runTaskBallAnimationSelfTest() -> Never {
                                         startedAt: Date(), taskID: "animation-extra")
     view.applyTaskProgress(result(items + [extraRunning]), events: [event])
     if !view.isTaskCelebrationActive { failures.append("celebration-interrupted") }
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-content-cleanup") }
     settle(1.2)
     if !view.isTaskCelebrationActive || !view.activeTaskBallClicks.isEmpty {
         failures.append("ball-click-interferes-with-celebration")
@@ -4588,7 +4591,8 @@ func renderPreviewOnce(
     reduceMotion: Bool = false,
     hoverInteraction: Bool = false,
     scrollOffset: CGFloat = 0,
-    clickedBall: TaskProgressKind? = nil
+    clickedBall: TaskProgressKind? = nil,
+    clickTime: Double = 0.38
 ) -> Never {
     // 离屏创建 NSView 并缓存到位图，不需要真正显示窗口即可生成 UI 预览 PNG。
     let previewTaskItems: [TaskProgressItem]
@@ -4751,7 +4755,7 @@ func renderPreviewOnce(
     }
     view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion)
     if let clickedBall {
-        view.prepareTaskBallClickPreview(for: clickedBall, reduceMotion: reduceMotion)
+        view.prepareTaskBallClickPreview(for: clickedBall, reduceMotion: reduceMotion, time: clickTime)
     }
     if hoverInteraction {
         let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
