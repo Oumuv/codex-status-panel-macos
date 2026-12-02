@@ -1,8 +1,11 @@
-// Version-bound companion: use Orca's authenticated client, never write its stores.
+// Capability-checked companion: use Orca's authenticated client, never write its stores.
 const fs = require('node:fs');
 const path = require('node:path');
 
-const supportedCommit = '303cb6302da8b755878fea4fe6d9fadcad0e39d5';
+const requiredCapabilities = [
+    'runtime-source-fence.v1',
+    'session-tabs.authoritative-inventory.v1',
+];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sessionID = /^[A-Za-z0-9_-]{8,128}$/;
 
@@ -32,13 +35,18 @@ function failureResult(error, state = navigationState()) {
     const partial = ['worktreeActivated', 'tabRequested', 'tabActivated'].includes(state.activationStage);
     return { outcome: partial ? 'partialActivation' : cause, ...(partial ? { cause } : {}), ...state };
 }
-function validateRuntimeStatus(status, expectedAppPID, version) {
+function isRecord(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+function validateRuntimeStatus(status, expectedAppPID) {
     requireCondition(Number.isInteger(expectedAppPID) && expectedAppPID > 1, 'invalidRequest');
-    requireCondition(status.ok === true && status.result?.target?.kind === 'local'
+    requireCondition(status?.ok === true && status.result?.target?.kind === 'local'
         && status.result.app?.running === true && status.result.app.pid === expectedAppPID, 'instanceMismatch');
     requireCondition(status.result.runtime?.reachable === true
-        && status.result.runtime.appVersion === version
         && typeof status.result.runtime.runtimeId === 'string' && status.result.runtime.runtimeId.length > 0, 'unavailable');
+    const capabilities = status.result.runtime.capabilities;
+    requireCondition(Array.isArray(capabilities) && capabilities.every(value => typeof value === 'string')
+        && requiredCapabilities.every(value => capabilities.includes(value)), 'unsupportedCapabilities');
     return status.result.runtime.runtimeId;
 }
 
@@ -63,6 +71,7 @@ async function navigate(rawRequest, call, {
         rows = listed.agents;
     }
     requireCondition(Array.isArray(rows), 'invalidResponse');
+    requireCondition(rows.every(isRecord), 'invalidResponse');
     const candidates = rows.filter(row => row.kind === 'chat' && row.agent === 'codex'
         && row.hostId === 'local' && row.worktreeId === worktreeId
         && typeof row.orcaSessionId === 'string' && sessionID.test(row.orcaSessionId));
@@ -85,16 +94,22 @@ async function navigate(rawRequest, call, {
     const shown = await call('agent.show', { id: `orca_session_id:${sessionId}` });
     requireCondition(shown.orcaSessionId === sessionId && shown.kind === 'chat'
         && Array.isArray(shown.places), 'identityMismatch');
+    requireCondition(shown.places.every(isRecord), 'invalidResponse');
     const places = shown.places.filter(row => row.kind === 'chat' && row.agent === 'codex'
         && row.hostId === 'local' && row.worktreeId === worktreeId && row.orcaSessionId === sessionId);
     requireCondition(places.length > 0, 'notFound');
     requireCondition(places.length === 1, 'ambiguous');
+    requireCondition(typeof places[0].paneKey === 'string' && places[0].paneKey.length > 0, 'invalidResponse');
     const params = { worktree: `id:${worktreeId}` };
     const before = await call('session.tabs.list', params);
     requireCondition(before.worktree === worktreeId && Array.isArray(before.tabs), 'invalidResponse');
+    requireCondition(before.tabs.every(isRecord), 'invalidResponse');
     const tabs = before.tabs.filter(tab => tab.type === 'agent-session' && tab.agent === 'codex' && tab.sessionId === sessionId);
     requireCondition(tabs.length > 0, 'notFound');
-    requireCondition(tabs.length === 1 && typeof tabs[0].id === 'string', 'ambiguous');
+    requireCondition(tabs.length === 1, 'ambiguous');
+    requireCondition(typeof tabs[0].id === 'string' && tabs[0].id.length > 0
+        && typeof tabs[0].isActive === 'boolean'
+        && (before.activeTabId === null || typeof before.activeTabId === 'string'), 'invalidResponse');
     const tabId = tabs[0].id;
     const target = { threadID: request.threadID, orcaSessionID: sessionId, worktreeId, tabId,
         paneKey: places[0].paneKey, candidateCount: ids.length, mapping: 'provider-session-id' };
@@ -120,7 +135,8 @@ async function navigate(rawRequest, call, {
     await mutate('session.tabs.activate', { ...params, tabId, navigation: 'all', intent: 'user' }, 'tabRequested', 'tabActivated');
     for (let attempt = 0; attempt < 8; attempt++) {
         const after = await call('session.tabs.list', params);
-        const current = after.tabs?.filter(tab => tab.type === 'agent-session' && tab.sessionId === sessionId && tab.id === tabId);
+        requireCondition(Array.isArray(after.tabs) && after.tabs.every(isRecord), 'invalidResponse');
+        const current = after.tabs.filter(tab => tab.type === 'agent-session' && tab.sessionId === sessionId && tab.id === tabId);
         requireCondition(after.worktree === worktreeId && current?.length === 1, 'targetClosed');
         if (current[0].isActive === true && after.activeTabId === tabId) {
             // Selection may be a headless projection, not a real-window acknowledgement.
@@ -145,22 +161,31 @@ async function main(state) {
     requireCondition(typeof appPath === 'string' && path.isAbsolute(appPath), 'invalidRequest');
     const resources = path.join(appPath, 'Contents/Resources');
     const build = JSON.parse(fs.readFileSync(path.join(resources, 'orca-local-build.json'), 'utf8'));
-    // shortcut: private APIs are fenced to the inspected build; use a public reveal API when Orca exposes one.
-    requireCondition(build.appId === 'com.stablyai.orca' && build.version === '1.4.284'
-        && build.commit === supportedCommit && build.platform === 'darwin', 'unsupportedVersion');
-    const { RuntimeClient } = require(path.join(resources, 'app.asar.unpacked/out/cli/runtime/client.js'));
+    requireCondition(build && build.appId === 'com.stablyai.orca' && build.platform === 'darwin', 'instanceMismatch');
+    let RuntimeClient;
+    try {
+        ({ RuntimeClient } = require(path.join(resources, 'app.asar.unpacked/out/cli/runtime/client.js')));
+    } catch {
+        throw new NavigationError('incompatibleClient');
+    }
+    requireCondition(typeof RuntimeClient === 'function'
+        && typeof RuntimeClient.prototype?.getCliStatus === 'function'
+        && typeof RuntimeClient.prototype?.call === 'function', 'incompatibleClient');
     const client = new RuntimeClient(undefined, 1500, null, null);
-    const runtimeId = validateRuntimeStatus(await client.getCliStatus(), request.expectedAppPID, build.version);
+    const status = await client.getCliStatus();
+    const runtimeId = validateRuntimeStatus(status, request.expectedAppPID);
     if (request.expectedRuntimeID) requireCondition(runtimeId === request.expectedRuntimeID, 'runtimeChanged');
     const call = async (method, params) => {
         const response = await client.call(method, params, runtimeId ? { preflightRuntimeId: runtimeId } : undefined);
-        requireCondition(response.ok === true && typeof response._meta?.runtimeId === 'string', 'invalidResponse');
+        requireCondition(response?.ok === true && typeof response._meta?.runtimeId === 'string'
+            && isRecord(response.result), 'invalidResponse');
         requireCondition(response._meta.runtimeId === runtimeId, 'runtimeChanged');
         return response.result;
     };
     const result = await navigate(request, call, { state });
     process.stdout.write(JSON.stringify({ ...result, runtimeID: runtimeId, appPID: request.expectedAppPID,
-        version: build.version, versionEvidence: 'runtime-reported-version;disk-commit-only' }) + '\n');
+        version: typeof status.result.runtime.appVersion === 'string' ? status.result.runtime.appVersion : undefined,
+        compatibilityEvidence: 'runtime-capabilities;response-contracts;runtime-source-fence' }) + '\n');
 }
 if (require.main === module) {
     const state = navigationState();
