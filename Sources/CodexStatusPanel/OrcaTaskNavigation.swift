@@ -115,7 +115,7 @@ struct OrcaNavigationResult: Codable {
     var appPID: Int32?
     var version: String?
     var verification: String?
-    var versionEvidence: String?
+    var compatibilityEvidence: String?
     var requestSent: Bool?
     var mutationUncertain: Bool?
     var activationStage: String?
@@ -148,7 +148,9 @@ struct OrcaNavigationResult: Codable {
         case "requested": return "已发送实验性 Orca 定位请求，可能切换同 runtime 的其他客户端；真实聊天窗口的选中状态尚未核验。"
         case "ambiguous", "tooManyCandidates", "incompleteInventory": return "Orca 目标不唯一或列表不完整，未切换会话。"
         case "notFound", "targetClosed", "targetChanged", "tab_not_found": return "目标会话或标签已关闭、移动或不在当前工作区，未新建或恢复会话。"
-        case "unsupportedVersion": return "当前 Orca 版本未通过导航兼容检查，未切换会话。"
+        case "unsupportedCapabilities": return "Orca 未提供定位所需的实例隔离或可靠标签清单能力，未切换会话。"
+        case "incompatibleClient": return "Orca 本地通信接口不可用或结构已变化，未切换会话。"
+        case "invalidResponse": return "Orca 返回的定位数据不符合接口约定，已停止继续切换。"
         case "timedOut": return "Orca 定位超时，不能确认是否切换成功。"
         case "mutationPending": return "先前定位请求可能仍会执行，已阻止后续自动定位；关闭 socket 或切换 runtime/PID 不能撤回它。请手动接管 Orca，重启面板也不是旧请求已取消的证明。"
         case "partialActivation": return "Orca 工作区可能已切换，但标签定位未完成；没有自动回滚或重试。\(mutationUncertain == true ? "请求仍可能执行，后续自动定位已停用。" : "请手动确认当前窗口。")"

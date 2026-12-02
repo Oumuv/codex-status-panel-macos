@@ -8,6 +8,7 @@ const sessionID = '00000000-0000-4000-8000-000000000002';
 const secondSessionID = '00000000-0000-4000-8000-000000000003';
 const worktreeId = 'repo::/fixture';
 const request = { action: 'resolve', threadID, workingDirectory: '/fixture', allowHistoryRead: true, experimentalNavigation: true };
+const capabilities = ['runtime-source-fence.v1', 'session-tabs.authoritative-inventory.v1'];
 function fixture(options = {}) {
     const fixtureSessionID = options.sessionID ?? sessionID;
     const place = { kind: 'chat', agent: 'codex', hostId: 'local', worktreeId, orcaSessionId: fixtureSessionID, paneKey: 'precise-pane' };
@@ -158,16 +159,19 @@ func runOrcaNavigationDiagnostic(target: TaskProgressTarget, mode: String, allow
         const callsFile = path.join(temp, 'mock-calls.jsonl');
         const clientEventsFile = path.join(temp, 'mock-client-events.txt');
         const manifestFile = path.join(resources, 'orca-local-build.json');
+        const mockConfigFile = path.join(temp, 'mock-config.json');
         const manifest = { appId: 'com.stablyai.orca', version: '1.4.284', platform: 'darwin',
             commit: '303cb6302da8b755878fea4fe6d9fadcad0e39d5' };
         fs.mkdirSync(path.dirname(clientFile), { recursive: true });
         fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+        fs.writeFileSync(mockConfigFile, '{}');
         // Only this temporary module is loaded by the real bridge entry; every response is synthetic.
         fs.writeFileSync(clientFile, `
 const fs = require('node:fs');
 fs.appendFileSync(${JSON.stringify(clientEventsFile)}, 'load\\n');
 const threadID = ${JSON.stringify(threadID)}, sessionID = ${JSON.stringify(sessionID)}, worktreeId = ${JSON.stringify(worktreeId)};
 ${fixture.toString()}
+const config = () => JSON.parse(fs.readFileSync(${JSON.stringify(mockConfigFile)}, 'utf8'));
 module.exports.RuntimeClient = class {
     constructor() {
         fs.appendFileSync(${JSON.stringify(clientEventsFile)}, 'construct\\n');
@@ -175,19 +179,21 @@ module.exports.RuntimeClient = class {
             throw Error('injected environment');
     }
     getCliStatus() { return { ok: true, result: { target: { kind: 'local' }, app: { running: true, pid: 42 },
-        runtime: { reachable: true, appVersion: '1.4.284', runtimeId: 'fixture-runtime' } } }; }
+        runtime: { reachable: true, appVersion: JSON.parse(fs.readFileSync(${JSON.stringify(manifestFile)}, 'utf8')).version,
+            runtimeId: 'fixture-runtime', capabilities: ${JSON.stringify(capabilities)}, ...config().runtime } } }; }
     async call(method, params, options) {
         if (options.preflightRuntimeId !== 'fixture-runtime') throw Error('missing runtime fence');
         fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ method, params }) + '\\n');
         this.f ??= fixture();
-        const result = await this.f.call(method, params);
+        let result = await this.f.call(method, params);
         if (method === 'agent.list') result.agents = [this.f.place, ...Array.from({ length: 7 }, (_, i) =>
             ({ ...this.f.place, orcaSessionId: 'candidate_' + i })), this.f.place];
         if (method === 'agentSession.history' && params.sessionId !== sessionID)
             result.providerSession.id = '00000000-0000-4000-8000-000000000099';
         result.lastAssistantMessage = 'SYNTHETIC_PRIVATE_BODY';
         if (method === 'agentSession.history') result.items = [{ text: 'SYNTHETIC_PRIVATE_BODY' }];
-        return { ok: true, result, _meta: { runtimeId: 'fixture-runtime' } };
+        if (config().malformedMethod === method) result = null;
+        return { ok: true, result, _meta: { runtimeId: config().responseRuntimeID ?? 'fixture-runtime' } };
     }
 };
 `);
@@ -438,9 +444,8 @@ print("orca-navigation-pure-swift: \\(checks)/\\(checks) passed; no real App or 
         assert(calls.filter(call => call.method.endsWith('.activate')).every(call => call.params.navigation === 'all'));
         assert(calls.filter(call => call.method === 'agentSession.history').every(call => call.params.limit === 1 && call.params.direction === 'tail'));
         const bridge = require.resolve('../Resources/orca-task-navigation.cjs');
-        for (const [input, build, outcome] of [[{ ...request, expectedAppPID: 42 }, { ...manifest, commit: 'wrong' }, 'unsupportedVersion'],
-            [{ ...request, expectedAppPID: 42 }, { ...manifest, version: '1.4.285' }, 'unsupportedVersion'],
-            [{ ...request, expectedAppPID: 42 }, { ...manifest, platform: 'other' }, 'unsupportedVersion'],
+        for (const [input, build, outcome] of [
+            [{ ...request, expectedAppPID: 42 }, { ...manifest, platform: 'other' }, 'instanceMismatch'],
             [{ ...request, expectedAppPID: 43 }, manifest, 'instanceMismatch'],
             [{ ...request, expectedAppPID: 42, expectedRuntimeID: 'replacement' }, manifest, 'runtimeChanged']]) {
             fs.writeFileSync(manifestFile, JSON.stringify(build));
@@ -451,7 +456,100 @@ print("orca-navigation-pure-swift: \\(checks)/\\(checks) passed; no real App or 
             assert.equal(result.stderr, '');
         }
         const finalCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-        assert.deepEqual(finalCalls, calls, 'version/PID/runtime rejection must not reach data RPC');
+        assert.deepEqual(finalCalls, calls, 'identity/runtime rejection must not reach data RPC');
+        const currentManifest = { ...manifest, version: '1.4.286', commit: '400428cb4d842ea3ff70677a219d1742cfb009c1' };
+        fs.writeFileSync(manifestFile, JSON.stringify(currentManifest));
+        const currentResolved = spawnSync(process.execPath, [bridge, mockApp], {
+            input: JSON.stringify({ ...request, expectedAppPID: 42 }), encoding: 'utf8', timeout: 3000,
+            env: { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: '1' },
+        });
+        assert.equal(currentResolved.status, 0, `current build must pass preflight: ${currentResolved.stdout}`);
+        assert.equal(JSON.parse(currentResolved.stdout).outcome, 'resolved');
+        const currentClicked = JSON.parse(run(harness, ['--mock-click'], { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: undefined }));
+        assert.equal(currentClicked.outcome, 'requested');
+        assert.equal(currentClicked.version, currentManifest.version);
+        assert.equal(currentClicked.mutationUncertain, false);
+        assert(!JSON.stringify(currentClicked).includes('SYNTHETIC_PRIVATE_BODY'));
+        const currentCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        assert.equal(currentCalls.filter(call => call.method.endsWith('.activate')).length - 6, 2);
+        for (const build of [
+            { ...currentManifest, commit: manifest.commit },
+            { ...manifest, commit: currentManifest.commit },
+            { ...currentManifest, commit: 'unreviewed' },
+            { ...currentManifest, version: '99.0.0-daily' },
+            { appId: manifest.appId, platform: manifest.platform },
+        ]) {
+            fs.writeFileSync(manifestFile, JSON.stringify(build));
+            fs.writeFileSync(mockConfigFile, JSON.stringify({ runtime: { appVersion: 'different-running-build',
+                capabilities: [...capabilities, 'future-extra-capability'] } }));
+            const result = JSON.parse(run(harness, ['--mock-click'], { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: undefined }));
+            assert.equal(result.outcome, 'requested', 'compatible contracts must not depend on version or commit');
+            assert.equal(result.version, 'different-running-build');
+            assert.equal(result.compatibilityEvidence, 'runtime-capabilities;response-contracts;runtime-source-fence');
+            assert.equal(result.mutationUncertain, false);
+        }
+        fs.writeFileSync(mockConfigFile, JSON.stringify({ runtime: { appVersion: null } }));
+        const noVersion = JSON.parse(run(harness, ['--mock-click'], { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: undefined }));
+        assert.equal(noVersion.outcome, 'requested');
+        assert.equal(noVersion.version, undefined);
+        fs.writeFileSync(mockConfigFile, '{}');
+        const compatibleCalls = fs.readFileSync(callsFile, 'utf8');
+        for (const build of [{ ...manifest, appId: 'other.app' }, { ...manifest, platform: 'linux' }, {}, null]) {
+            fs.writeFileSync(manifestFile, JSON.stringify(build));
+            const eventsBefore = fs.readFileSync(clientEventsFile, 'utf8');
+            const result = spawnSync(process.execPath, [bridge, mockApp], {
+                input: JSON.stringify({ ...request, expectedAppPID: 42 }), encoding: 'utf8', timeout: 3000,
+                env: { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: '1' },
+            });
+            assert.equal(result.status, 1);
+            const rejectedBuild = JSON.parse(result.stdout);
+            assert.equal(rejectedBuild.outcome, 'instanceMismatch');
+            assert.equal(rejectedBuild.requestSent, false);
+            assert.equal(rejectedBuild.mutationUncertain, false);
+            assert.equal(fs.readFileSync(clientEventsFile, 'utf8'), eventsBefore, 'wrong App identity must not load RuntimeClient');
+        }
+        fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+        for (const value of [[], capabilities.slice(0, 1), capabilities.slice(1), null, {}, [capabilities[0], 42]]) {
+            fs.writeFileSync(mockConfigFile, JSON.stringify({ runtime: { capabilities: value } }));
+            const result = spawnSync(process.execPath, [bridge, mockApp], {
+                input: JSON.stringify({ ...request, action: 'focus', expectedAppPID: 42 }), encoding: 'utf8', timeout: 3000,
+                env: { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: '1' },
+            });
+            assert.equal(result.status, 1);
+            const rejected = JSON.parse(result.stdout);
+            assert.equal(rejected.outcome, 'unsupportedCapabilities');
+            assert.equal(rejected.requestSent, false);
+            assert.equal(rejected.mutationUncertain, false);
+        }
+        assert.equal(fs.readFileSync(callsFile, 'utf8'), compatibleCalls, 'capability/identity rejection must not reach data RPC');
+        for (const config of [{ malformedMethod: 'session.tabs.list' }, { responseRuntimeID: 'replacement-runtime' }]) {
+            fs.writeFileSync(mockConfigFile, JSON.stringify(config));
+            const before = fs.readFileSync(callsFile, 'utf8');
+            const result = spawnSync(process.execPath, [bridge, mockApp], {
+                input: JSON.stringify({ ...request, action: 'focus', expectedAppPID: 42 }), encoding: 'utf8', timeout: 3000,
+                env: { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: '1' },
+            });
+            assert.equal(result.status, 1);
+            const rejected = JSON.parse(result.stdout);
+            assert.equal(rejected.outcome, config.malformedMethod ? 'invalidResponse' : 'runtimeChanged');
+            assert.equal(rejected.requestSent, false);
+            assert(!fs.readFileSync(callsFile, 'utf8').slice(before.length).includes('.activate'));
+        }
+        fs.writeFileSync(mockConfigFile, '{}');
+        const clientSource = fs.readFileSync(clientFile, 'utf8');
+        for (const exported of ['{}', '{ RuntimeClient: {} }', '{ RuntimeClient: class {} }']) {
+            fs.writeFileSync(clientFile, `module.exports = ${exported};`);
+            const before = fs.readFileSync(callsFile, 'utf8');
+            const result = spawnSync(process.execPath, [bridge, mockApp], {
+                input: JSON.stringify({ ...request, expectedAppPID: 42 }), encoding: 'utf8', timeout: 3000,
+                env: { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: '1' },
+            });
+            assert.equal(result.status, 1);
+            assert.equal(JSON.parse(result.stdout).outcome, 'incompatibleClient');
+            assert.equal(fs.readFileSync(callsFile, 'utf8'), before);
+        }
+        fs.writeFileSync(clientFile, clientSource);
+        console.log('orca-navigation-capability-compatibility: arbitrary/missing version and commit passed resolve/focus; missing capabilities, changed contracts and wrong identities refused');
         console.log('orca-navigation-mock-transport: default click + Swift/CJS request path, histories 8+1 and 1+1, all-client mutations 6; no real runtime');
         console.log(`orca-navigation-entry-only: ${rejected.length + 4}/${rejected.length + 4} passed; no application dispatch`);
     } finally {
@@ -537,6 +635,37 @@ print("orca-navigation-pure-swift: \\(checks)/\\(checks) passed; no real App or 
         const f = fixture(); await rejectsWithoutFocus({ tabs: [f.tab, { ...f.tab, id: 'second-tab' }] }, 'ambiguous');
     });
     await check(async () => {
+        const f = fixture();
+        for (const row of [null, [], 42]) {
+            await rejectsWithoutFocus({ rows: [f.place, row] }, 'invalidResponse');
+            await rejectsWithoutFocus({ places: [f.place, row] }, 'invalidResponse');
+            await rejectsWithoutFocus({ tabs: [f.tab, row] }, 'invalidResponse');
+        }
+    });
+    await check(async () => {
+        const f = fixture();
+        for (const paneKey of [undefined, '', 42]) {
+            await rejectsWithoutFocus({ places: [{ ...f.place, paneKey }] }, 'invalidResponse');
+        }
+        for (const id of [undefined, '', 42]) {
+            await rejectsWithoutFocus({ tabs: [{ ...f.tab, id }] }, 'invalidResponse');
+        }
+        for (const isActive of [undefined, 'true', 1]) {
+            await rejectsWithoutFocus({ tabs: [{ ...f.tab, isActive }] }, 'invalidResponse');
+        }
+    });
+    await check(async () => {
+        for (const activeTabId of [undefined, 42]) {
+            const f = fixture();
+            const call = async (method, params) => {
+                const result = await f.call(method, params);
+                return method === 'session.tabs.list' ? { ...result, activeTabId } : result;
+            };
+            await assert.rejects(navigate({ ...request, action: 'focus' }, call), e => e.outcome === 'invalidResponse');
+            assert(!f.calls.some(([method]) => method.endsWith('.activate')));
+        }
+    });
+    await check(async () => {
         const f = fixture(); await rejectsWithoutFocus({ rows: [f.place, { ...f.place, orcaSessionId: secondSessionID }] }, 'ambiguous');
     });
     await check(async () => {
@@ -563,14 +692,22 @@ print("orca-navigation-pure-swift: \\(checks)/\\(checks) passed; no real App or 
     });
     await check(async () => {
         const status = { ok: true, result: { target: { kind: 'local' }, app: { running: true, pid: 42 },
-            runtime: { reachable: true, appVersion: 'fixture', runtimeId: 'runtime' } } };
-        assert.equal(validateRuntimeStatus(status, 42, 'fixture'), 'runtime');
-        assert.throws(() => validateRuntimeStatus(status, 43, 'fixture'), e => e.outcome === 'instanceMismatch');
-        assert.throws(() => validateRuntimeStatus(status, 42, 'other'), e => e.outcome === 'unavailable');
+            runtime: { reachable: true, appVersion: 'fixture', runtimeId: 'runtime', capabilities } } };
+        assert.equal(validateRuntimeStatus(status, 42), 'runtime');
+        assert.throws(() => validateRuntimeStatus(status, 43), e => e.outcome === 'instanceMismatch');
+        assert.throws(() => validateRuntimeStatus(null, 42), e => e.outcome === 'instanceMismatch');
+        for (const appVersion of ['daily-future', undefined, null, 123]) {
+            assert.equal(validateRuntimeStatus({ ...status, result: { ...status.result,
+                runtime: { ...status.result.runtime, appVersion } } }, 42), 'runtime');
+        }
+        for (const missing of [undefined, null, [], capabilities.slice(1), capabilities.slice(0, 1), [42]]) {
+            assert.throws(() => validateRuntimeStatus({ ...status, result: { ...status.result,
+                runtime: { ...status.result.runtime, capabilities: missing } } }, 42), e => e.outcome === 'unsupportedCapabilities');
+        }
         assert.throws(() => validateRuntimeStatus({ ...status, result: { ...status.result,
-            runtime: { ...status.result.runtime, runtimeId: '' } } }, 42, 'fixture'), e => e.outcome === 'unavailable');
+            runtime: { ...status.result.runtime, runtimeId: '' } } }, 42), e => e.outcome === 'unavailable');
         assert.throws(() => validateRuntimeStatus({ ...status, result: { ...status.result,
-            target: { kind: 'environment' } } }, 42, 'fixture'), e => e.outcome === 'instanceMismatch');
+            target: { kind: 'environment' } } }, 42), e => e.outcome === 'instanceMismatch');
     });
     await check(async () => {
         const f = fixture();
