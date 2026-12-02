@@ -2,7 +2,7 @@
 
 面向 macOS 的菜单栏浮动面板，用于集中查看 Codex 额度、Codex/Pi CLI 任务状态和可选行情。面板可以跟随 Codex 桌面端窗口；没有可跟随窗口时会独立显示，并允许拖动和记忆位置。
 
-当前版本：`1.3.3`（build `12`）。支持 Apple Silicon 与 Intel Mac。
+当前版本：`1.3.4`（build `13`）。支持 Apple Silicon 与 Intel Mac。
 
 ## 主要功能
 
