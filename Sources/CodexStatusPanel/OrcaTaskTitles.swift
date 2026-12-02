@@ -1,11 +1,14 @@
 import AppKit
-import Dispatch
 import Foundation
 
 final class OrcaTaskTitleReader {
     struct Titles: Equatable {
         var bySessionID: [String: String] = [:]
         var byThreadID: [String: String] = [:]
+        var threadIDsBySessionID: [String: String] = [:]
+        var lookupFailedSessionIDs: Set<String> = []
+        var runtimeID: String?
+        var failureCodes: [String: Int] = [:]
     }
 
     private struct Response: Decodable {
@@ -17,8 +20,12 @@ final class OrcaTaskTitleReader {
                 let hostId: String?
                 let title: String?
                 let threadId: String?
+                let threadLookupFailed: Bool?
             }
             let agents: [Agent]
+            let runtimeID: String?
+            let truncated: Bool?
+            let failureCodes: [String: Int]?
         }
         let ok: Bool
         let result: Result?
@@ -27,6 +34,8 @@ final class OrcaTaskTitleReader {
     private let loadData: () -> Data?
     private var cachedTitles = Titles()
     private var nextRefreshAt = Date.distantPast
+    private var verifiedAt: [String: Date] = [:]
+    private var lastFailureSummary = ""
 
     init(loadData: @escaping () -> Data? = OrcaTaskTitleReader.loadLocalAgents) {
         self.loadData = loadData
@@ -35,7 +44,27 @@ final class OrcaTaskTitleReader {
     func read(at now: Date) -> Titles {
         guard now >= nextRefreshAt else { return cachedTitles }
         nextRefreshAt = now.addingTimeInterval(15)
-        if let data = loadData(), let titles = Self.titles(from: data) {
+        if let data = loadData(), var titles = Self.titles(from: data) {
+            let summary = titles.failureCodes.sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }.joined(separator: ",")
+            if summary != lastFailureSummary && !summary.isEmpty {
+                fputs("task-titles: 部分线程关联查询失败（\(summary)）；仅限时复用同实例已验证关联\n", stderr)
+            }
+            lastFailureSummary = summary
+            var nextVerifiedAt: [String: Date] = [:]
+            for id in titles.threadIDsBySessionID.keys { nextVerifiedAt[id] = now }
+            // A transient read failure may reuse a recent binding, never another runtime or a closed session.
+            if let runtimeID = titles.runtimeID, runtimeID == cachedTitles.runtimeID {
+                for id in titles.lookupFailedSessionIDs {
+                    guard let threadID = cachedTitles.threadIDsBySessionID[id],
+                          let verified = verifiedAt[id], now.timeIntervalSince(verified) <= 60
+                    else { continue }
+                    titles.threadIDsBySessionID[id] = threadID
+                    nextVerifiedAt[id] = verified
+                }
+            }
+            titles.byThreadID = Self.threadTitles(in: titles)
+            verifiedAt = nextVerifiedAt
             cachedTitles = titles
         }
         return cachedTitles
@@ -44,27 +73,51 @@ final class OrcaTaskTitleReader {
     static func titles(from data: Data) -> Titles? {
         guard data.count <= 4 * 1_048_576,
               let response = try? JSONDecoder().decode(Response.self, from: data),
-              response.ok, let result = response.result
+              response.ok, let result = response.result, result.truncated != true
         else { return nil }
         var titles = Titles()
-        var threadTitles: [String: Set<String>] = [:]
+        titles.runtimeID = result.runtimeID
+        titles.failureCodes = (result.failureCodes ?? [:]).filter {
+            $0.key.range(of: #"^[a-zA-Z_]{1,80}$"#, options: .regularExpression) != nil && (1...10_000).contains($0.value)
+        }
+        var sessionTitles: [String: Set<String>] = [:]
+        var sessionThreads: [String: Set<String>] = [:]
         for agent in result.agents {
             guard agent.agent == "codex", agent.kind == "chat", agent.hostId == "local",
-                  !agent.orcaSessionId.isEmpty, agent.orcaSessionId.utf8.count <= 128,
-                  agent.orcaSessionId.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil,
+                  let sessionID = normalizedSessionID(agent.orcaSessionId),
                   let title = agent.title?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !title.isEmpty
             else { continue }
             let titleValue = String(title.prefix(80))
-            titles.bySessionID[agent.orcaSessionId.lowercased()] = titleValue
+            sessionTitles[sessionID, default: []].insert(titleValue)
+            if agent.threadLookupFailed == true { titles.lookupFailedSessionIDs.insert(sessionID) }
             if let rawID = agent.threadId,
                let threadID = UUID(uuidString: rawID)?.uuidString.lowercased() {
-                threadTitles[threadID, default: []].insert(titleValue)
+                sessionThreads[sessionID, default: []].insert(threadID)
             }
         }
-        // 同一 Codex 线程在多个标签中标题不一致时，不猜测用户指的是哪个标签。
-        titles.byThreadID = threadTitles.compactMapValues { $0.count == 1 ? $0.first : nil }
+        titles.bySessionID = sessionTitles.compactMapValues { $0.count == 1 ? $0.first : nil }
+        for (id, threads) in sessionThreads where threads.count == 1 && titles.bySessionID[id] != nil {
+            titles.threadIDsBySessionID[id] = threads.first
+            titles.lookupFailedSessionIDs.remove(id)
+        }
+        titles.byThreadID = threadTitles(in: titles)
         return titles
+    }
+
+    static func normalizedSessionID(_ value: String) -> String? {
+        guard value.range(of: #"^[A-Za-z0-9_-]{8,128}$"#, options: .regularExpression) != nil else { return nil }
+        return UUID(uuidString: value)?.uuidString.lowercased() ?? value
+    }
+
+    private static func threadTitles(in titles: Titles) -> [String: String] {
+        var threadTitles: [String: Set<String>] = [:]
+        for (id, threadID) in titles.threadIDsBySessionID {
+            guard let title = titles.bySessionID[id] else { continue }
+            threadTitles[threadID, default: []].insert(title)
+        }
+        // 同一 Codex 线程在多个标签中标题不一致时，不猜测用户指的是哪个标签。
+        return threadTitles.compactMapValues { $0.count == 1 ? $0.first : nil }
     }
 
     private static func loadLocalAgents() -> Data? {
@@ -74,89 +127,26 @@ final class OrcaTaskTitleReader {
         let executable = appURL.appendingPathComponent("Contents/Resources/bin/orca")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
 
-        let process = Process()
-        let pipe = Pipe()
         let node = appURL.appendingPathComponent("Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents")
         let resources = appURL.appendingPathComponent("Contents/Resources")
         let client = resources.appendingPathComponent("app.asar.unpacked/out/cli/runtime/client.js")
+        let executableURL: URL
+        let arguments: [String]
         if FileManager.default.isExecutableFile(atPath: node.path),
            FileManager.default.fileExists(atPath: client.path) {
-            process.executableURL = node
-            process.arguments = ["-e", localTitlesScript, resources.path]
-            process.standardError = FileHandle.standardError
+            guard let script = Bundle.main.url(forResource: "orca-task-titles", withExtension: "cjs") else { return nil }
+            executableURL = node
+            arguments = [script.path, resources.path]
         } else {
-            process.executableURL = executable
-            process.arguments = ["agent", "list", "--environment", "local", "--json"]
-            process.standardError = FileHandle.nullDevice
+            executableURL = executable
+            arguments = ["agent", "list", "--environment", "local", "--json"]
         }
-        var environment = ProcessInfo.processInfo.environment
-        environment.removeValue(forKey: "ORCA_CLI_COMMAND")
-        environment.removeValue(forKey: "ORCA_CLI_HANDOFF")
-        environment.removeValue(forKey: "NODE_OPTIONS")
-        environment.removeValue(forKey: "NODE_REPL_EXTERNAL_MODULE")
-        process.environment = environment
-        process.standardOutput = pipe
-        do {
-            try process.run()
-        } catch {
-            fputs("task-titles: 无法查询 Orca 标题：\(error.localizedDescription)\n", stderr)
+        let result = NavigationCommand.run(executable: executableURL, arguments: arguments,
+                                           timeout: 2, maximumOutputBytes: 4 * 1_048_576)
+        guard result.failure == nil, result.status == 0 else {
+            fputs("task-titles: Orca 标题查询未完成，保留已有标题（\(result.failure ?? "clientFailure")）\n", stderr)
             return nil
         }
-
-        // 仅终止本次只读 CLI 子进程，不让 Orca 响应异常拖住任务刷新。
-        let timeout = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: timeout)
-        defer {
-            timeout.cancel()
-            try? pipe.fileHandleForReading.close()
-        }
-        var data = Data()
-        while let chunk = try? pipe.fileHandleForReading.read(upToCount: 65_536), !chunk.isEmpty {
-            data.append(chunk)
-            if data.count > 4 * 1_048_576 {
-                if process.isRunning { process.terminate() }
-                process.waitUntilExit()
-                fputs("task-titles: Orca 标题响应过大，使用任务正文\n", stderr)
-                return nil
-            }
-        }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            fputs("task-titles: Orca 标题查询未完成，保留已有标题\n", stderr)
-            return nil
-        }
-        return data
+        return result.output
     }
-
-    // shortcut: 普通聊天的线程关联依赖 Orca 随包的只读接口；有公开 CLI 字段后改用 CLI。
-    private static let localTitlesScript = #"""
-    const { RuntimeClient } = require(process.argv[1] + "/app.asar.unpacked/out/cli/runtime/client.js");
-    const client = new RuntimeClient(undefined, 1500, null, null);
-    (async () => {
-        const response = await client.call("agent.list", {});
-        const agents = response.result.agents
-            .filter(a => a.agent === "codex" && a.kind === "chat" && a.hostId === "local")
-            .map(a => ({ orcaSessionId: a.orcaSessionId, kind: a.kind,
-                agent: a.agent, hostId: a.hostId, title: a.title }));
-        let unavailable = 0;
-        await Promise.all(agents.map(async agent => {
-            try {
-                const history = await client.call("agentSession.history", {
-                    sessionId: agent.orcaSessionId, direction: "tail", limit: 1
-                });
-                if (history.result.ok === true && history.result.page?.sessionId === agent.orcaSessionId
-                    && history.result.providerSession?.key === "session_id") {
-                    agent.threadId = history.result.providerSession.id;
-                }
-            } catch { unavailable += 1; }
-        }));
-        if (unavailable) console.error(`task-titles: ${unavailable} Orca thread lookups unavailable; using fallback titles`);
-        process.stdout.write(JSON.stringify({ ok: true, result: { agents } }));
-    })().catch(() => {
-        console.error("task-titles: cannot read local Orca titles; keeping cached titles");
-        process.exitCode = 1;
-    });
-    """#
 }
