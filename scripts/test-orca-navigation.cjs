@@ -60,8 +60,11 @@ function runSwiftOfflineChecks() {
     assert(!routing.slice(routing.indexOf('private func openCodexTask'), routing.indexOf('private func focusProcess')).includes('openOrca('));
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-navigation-offline-'));
     const run = (command, args, environment = {}) => {
-        const result = spawnSync(command, args, { encoding: 'utf8', timeout: 60000,
-            env: { ...process.env, CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: '0', ...environment } });
+        const env = { ...process.env, CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: '0', ...environment };
+        for (const [key, value] of Object.entries(environment)) {
+            if (value === undefined) delete env[key];
+        }
+        const result = spawnSync(command, args, { encoding: 'utf8', timeout: 60000, env });
         assert.equal(result.status, 0, `${command}: ${result.stderr || result.error || result.stdout}`);
         return result.stdout;
     };
@@ -215,16 +218,17 @@ runOrcaNavigationDiagnostic(target: target, mode: CommandLine.arguments[1],
     allowHistoryRead: CommandLine.arguments.contains("--allow-orca-history-read"))
 `);
         const authorizationFailures = [];
-        const experimentValues = [undefined, '0', 'true', 'yes', ' 1', '1'];
+        const experimentValues = [undefined, '', '0', 'true', 'yes', ' 1', '1'];
         let bridgeChecks = 0, diagnosticChecks = 0;
         const bridgeInput = { ...request, expectedAppPID: 42, expected: { threadID, orcaSessionID: sessionID,
             worktreeId, tabId: 'actual-tab-id', paneKey: 'precise-pane' } };
         for (const value of experimentValues) {
+            const enabled = value === undefined || value === '1';
             const environment = { ...process.env };
             delete environment.CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT;
             if (value !== undefined) environment.CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT = value;
             for (const action of ['resolve', 'focus']) {
-                for (const app of value === '1' ? [mockApp] : [mockApp, path.join(temp, 'Missing.app')]) {
+                for (const app of enabled ? [mockApp] : [mockApp, path.join(temp, 'Missing.app')]) {
                     bridgeChecks++;
                     const trace = () => [callsFile, clientEventsFile].map(file => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
                     const before = trace();
@@ -232,11 +236,11 @@ runOrcaNavigationDiagnostic(target: target, mode: CommandLine.arguments[1],
                         { encoding: 'utf8', timeout: 3000, env: { ...environment,
                             ORCA_PANEL_TEST: 'not-a-host', NODE_OPTIONS: '--require /no-injected-module', NODE_PATH: '/no-injected-module' } });
                     try {
-                        assert.equal(result.status, value === '1' ? 0 : 1);
+                        assert.equal(result.status, enabled ? 0 : 1);
                         assert.equal(result.stderr, '');
                         const output = JSON.parse(result.stdout);
-                        assert.equal(output.outcome, value === '1' ? (action === 'focus' ? 'requested' : 'resolved') : 'experimentDisabled');
-                        if (value !== '1') {
+                        assert.equal(output.outcome, enabled ? (action === 'focus' ? 'requested' : 'resolved') : 'experimentDisabled');
+                        if (!enabled) {
                             assert.equal(output.requestSent, false);
                             assert.equal(output.mutationUncertain, false);
                             assert.deepEqual(trace(), before, 'disabled entry loaded RuntimeClient or sent RPC');
@@ -253,7 +257,7 @@ runOrcaNavigationDiagnostic(target: target, mode: CommandLine.arguments[1],
                     const result = spawnSync(authorization, [mode, ...(consent ? ['--allow-orca-history-read'] : [])],
                         { encoding: 'utf8', timeout: 3000, env: environment });
                     try {
-                        const admitted = value === '1' && consent;
+                        const admitted = enabled && consent;
                         assert.equal(result.status, admitted ? 0 : 1);
                         if (admitted) {
                             assert.equal(result.stdout, `diagnostic-side-effects:${mode}\n`);
@@ -261,7 +265,7 @@ runOrcaNavigationDiagnostic(target: target, mode: CommandLine.arguments[1],
                         } else {
                             assert(!result.stdout.includes('diagnostic-side-effects:'), 'diagnostic reached GUI/discovery/RPC boundary');
                             const output = JSON.parse(result.stdout);
-                            assert.equal(output.outcome, value === '1' ? 'privacyConsentRequired' : 'experimentDisabled');
+                            assert.equal(output.outcome, enabled ? 'privacyConsentRequired' : 'experimentDisabled');
                             assert.equal(output.requestSent, false);
                             assert.equal(output.mutationUncertain, false);
                         }
@@ -304,7 +308,7 @@ for client: CodexTaskClient in [.cli, .unknown, .app, .pi, .t3, .orca] {
         rolloutPath: "", processID: 42, orcaSessionID: "codex_terminal_hint")
     check("native-chat-only", TaskWindowNavigator.usesOrcaChatNavigation(for: target) == (client == .orca))
     if client == .orca {
-        check("default-App-navigation-refused-before-runtime", OrcaTaskNavigator.perform(target, focus: true).outcome == "experimentDisabled")
+        check("disabled-App-navigation-refused-before-runtime", OrcaTaskNavigator.perform(target, focus: true).outcome == "experimentDisabled")
         check("history-flag-alone-cannot-enable-experiment", OrcaTaskNavigator.perform(target, focus: false, allowHistoryRead: true).outcome == "experimentDisabled")
     }
 }
@@ -349,8 +353,8 @@ let unknown = OrcaNavigationResult(outcome: "runtime_timeout", requestSent: true
 let encoded = try JSONEncoder().encode(unknown)
 let decoded = try JSONDecoder().decode(OrcaNavigationResult.self, from: encoded)
 check("uncertainty-survives-JSON", decoded.requestSent == true && decoded.mutationUncertain == true)
-check("experiment-default-off", !OrcaNavigationExperiment.isEnabled(environment: [:]))
-for value in ["0", "true", "yes", " 1"] {
+check("experiment-default-on", OrcaNavigationExperiment.isEnabled(environment: [:]))
+for value in ["0", "", "true", "yes", " 1"] {
     check("experiment-not-truthy", !OrcaNavigationExperiment.isEnabled(environment: [OrcaNavigationExperiment.environmentKey: value]))
 }
 check("experiment-explicit-one", OrcaNavigationExperiment.isEnabled(environment: [OrcaNavigationExperiment.environmentKey: "1"]))
@@ -415,7 +419,7 @@ check("late-A-does-not-admit-B", lateA && afterLate.outcome == "mutationPending"
 print("orca-navigation-pure-swift: \\(checks)/\\(checks) passed; no real App or runtime reads")
 `);
         process.stdout.write(run(harness, []));
-        const clicked = JSON.parse(run(harness, ['--mock-click'], { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: '1' }));
+        const clicked = JSON.parse(run(harness, ['--mock-click'], { CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT: undefined }));
         assert.equal(clicked.outcome, 'requested');
         assert.equal(clicked.verification, 'runtime-membership-only');
         assert(!JSON.stringify(clicked).includes('SYNTHETIC_PRIVATE_BODY'));

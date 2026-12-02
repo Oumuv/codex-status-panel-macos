@@ -6,7 +6,7 @@ enum OrcaNavigationExperiment {
     static let environmentKey = "CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT"
 
     static func isEnabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        environment[environmentKey] == "1"
+        (environment[environmentKey] ?? "1") == "1"
     }
 }
 
@@ -152,7 +152,7 @@ struct OrcaNavigationResult: Codable {
         case "timedOut": return "Orca 定位超时，不能确认是否切换成功。"
         case "mutationPending": return "先前定位请求可能仍会执行，已阻止后续自动定位；关闭 socket 或切换 runtime/PID 不能撤回它。请手动接管 Orca，重启面板也不是旧请求已取消的证明。"
         case "partialActivation": return "Orca 工作区可能已切换，但标签定位未完成；没有自动回滚或重试。\(mutationUncertain == true ? "请求仍可能执行，后续自动定位已停用。" : "请手动确认当前窗口。")"
-        case "experimentDisabled": return "实验定位未启用，未读取定位历史或发送导航。仅本次知情许可的安装可设置 CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT=1；这允许有限历史匹配、同 runtime 其他客户端切换及可能晚到的请求。"
+        case "experimentDisabled": return "实验定位已禁用，未读取定位历史或发送导航。该项默认启用（1）；移除非 1 设置或设置 CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT=1 可启用（允许有限历史匹配、同 runtime 其他客户端切换及可能晚到的请求）。"
         case "privacyConsentRequired": return "定位需要读取最多 8 个候选各 1 条尾历史，并对匹配项复核 1 次；列表和详情也可能包含最后一条回复。未取得本次读取许可，已停止。"
         case "activationOnly", "unverified": return "未能确认正确会话和前台窗口，不将仅激活 App 视为定位成功。"
         case "identityUnavailable", "identityMismatch", "instanceMismatch", "runtimeChanged": return "Orca 会话身份或实例无法核验，未继续切换。"

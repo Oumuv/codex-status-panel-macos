@@ -51,6 +51,9 @@ func runOrcaNavigationSelfTest() -> Never {
     check("unsent-focus-admitted", unsent.begin())
     unsent.finish(OrcaNavigationResult(outcome: "unavailable", requestSent: false, mutationUncertain: false))
     check("unsent-focus-can-retry", unsent.begin())
+    check("experiment-default-on", OrcaNavigationExperiment.isEnabled(environment: [:]))
+    check("experiment-explicit-one", OrcaNavigationExperiment.isEnabled(environment: [OrcaNavigationExperiment.environmentKey: "1"]))
+    check("experiment-disabled-when-zero", !OrcaNavigationExperiment.isEnabled(environment: [OrcaNavigationExperiment.environmentKey: "0"]))
     guard failures.isEmpty else {
         fputs("orca-navigation-self-test: failed \(failures.joined(separator: ","))\n", stderr)
         exit(1)
