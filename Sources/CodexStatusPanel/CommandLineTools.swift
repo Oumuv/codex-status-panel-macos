@@ -3348,6 +3348,24 @@ func runTaskScrollSelfTest() -> Never {
               && keys.filter { $0 == "ambientGlow" }.count == 2
               && !keys.contains("entranceScan") && !keys.contains("entranceGlow"))
     }
+    func textLayers(_ layer: CALayer) -> [CATextLayer] {
+        let current = (layer as? CATextLayer).map { [$0] } ?? []
+        return current
+            + (layer.sublayers ?? []).flatMap(textLayers)
+            + (layer.mask.map(textLayers) ?? [])
+    }
+    for kind in [TaskProgressKind.reading, .running, .waitingForInput, .completed, .failed, .idle] {
+        let row = TaskAttentionRowView(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        row.update(kind: kind, text: "Preview fixture", animationsEnabled: false)
+        row.preparePreviewFrame(contentsScale: 2)
+        for pass in 0..<4 {
+            row.needsLayout = true
+            row.layoutSubtreeIfNeeded()
+            let layers = textLayers(row.layer!)
+            check("preview-text-scale-\(kind.rawValue)-\(pass)",
+                  layers.count == 5 && layers.allSatisfy { $0.contentsScale == 2 })
+        }
+    }
     weak var releasedView: QuotaPanelView?
     autoreleasepool {
         let temporary = QuotaPanelView(frame: view.frame, marketPricesEnabled: false,
@@ -4704,6 +4722,7 @@ func renderPreviewOnce(
             showsStockPrices: true,
             stockRowCount: previewStockConfigurations.count
         )
+    let scale: CGFloat = 2
     let view = QuotaPanelView(frame: NSRect(origin: .zero, size: previewSize),
                              marketPricesEnabled: true, stockPricesEnabled: true)
     view.pointerSide = .bottom
@@ -4753,7 +4772,7 @@ func renderPreviewOnce(
         view.scrollTaskList(by: -(taskMode == .multipleScrolled ? taskProgressRowHeight * 2 : scrollOffset),
                             at: CGPoint(x: firstRow.midX, y: firstRow.midY))
     }
-    view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion)
+    view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion, contentsScale: scale)
     if let clickedBall {
         view.prepareTaskBallClickPreview(for: clickedBall, reduceMotion: reduceMotion, time: clickTime)
     }
@@ -4768,7 +4787,6 @@ func renderPreviewOnce(
         view.updateInteractionHover(at: point, animated: false)
     }
 
-    let scale: CGFloat = 2
     guard let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: Int(previewSize.width * scale),

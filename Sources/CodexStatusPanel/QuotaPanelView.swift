@@ -303,9 +303,15 @@ final class TaskAttentionRowView: NSView {
     private let magentaGlitchLayer = CATextLayer()
     private var displayedKind: TaskProgressKind?
     private var displayedText: String?
+    private var previewContentsScale: CGFloat?
     private(set) var animationsEnabled = false
 
     private static let statusFont = NSFont.systemFont(ofSize: 9.2, weight: .semibold)
+
+    private var textContentsScale: CGFloat {
+        window?.backingScaleFactor ?? previewContentsScale
+            ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -331,9 +337,7 @@ final class TaskAttentionRowView: NSView {
             width: min(66, bounds.width),
             height: 15
         )
-        let scale = window?.backingScaleFactor
-            ?? NSScreen.main?.backingScaleFactor
-            ?? 2
+        let scale = textContentsScale
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -436,7 +440,10 @@ final class TaskAttentionRowView: NSView {
         magentaGlitchLayer.opacity = 0
     }
 
-    func preparePreviewFrame() {
+    func preparePreviewFrame(contentsScale: CGFloat? = nil) {
+        previewContentsScale = contentsScale
+        needsLayout = true
+        layoutSubtreeIfNeeded()
         guard displayedKind != .idle,
               displayedKind != .reading
         else { return }
@@ -469,7 +476,7 @@ final class TaskAttentionRowView: NSView {
         textLayer.alignmentMode = .right
         textLayer.truncationMode = .end
         textLayer.isWrapped = false
-        textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        textLayer.contentsScale = textContentsScale
         textLayer.actions = [
             "bounds": NSNull(),
             "position": NSNull(),
@@ -1877,8 +1884,8 @@ final class QuotaPanelView: NSView {
         taskBallClickViews.values.forEach { $0.stopAnimations() }
     }
 
-    func prepareTaskEffectPreviewFrame(reduceMotion: Bool = false) {
-        taskRowAttentionViews.values.forEach { $0.preparePreviewFrame() }
+    func prepareTaskEffectPreviewFrame(reduceMotion: Bool = false, contentsScale: CGFloat? = nil) {
+        taskRowAttentionViews.values.forEach { $0.preparePreviewFrame(contentsScale: contentsScale) }
         if reduceMotion {
             taskCompletionCelebrationView.setReducedMotionHaloVisible(
                 !isCollapsed && usesLayeredTaskBalls
