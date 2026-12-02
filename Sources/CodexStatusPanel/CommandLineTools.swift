@@ -2046,7 +2046,37 @@ private func orcaTaskTitleFailures(now: Date) throws -> [String] {
     ])
     record("ambiguous-thread-title-is-not-guessed", OrcaTaskTitleReader.titles(from: ambiguousData)?
         .byThreadID.isEmpty == true)
+    let prefixedURL = directory.appendingPathComponent("prefixed-worker.jsonl")
+    let prefixedPrompt = "You are working inside Orca, a multi-agent IDE.\r\n"
+        + "Your coordinator's Orca session ID is: orca_session_id:\(firstID)\r\n"
+        + "Your Orca session ID is: orca_session_id:\(legacyID)\r\n=== TASK ===\r\n任务正文"
+    let prefixedRecord = try JSONSerialization.data(withJSONObject: [
+        "type": "event_msg", "payload": ["type": "user_message", "message": prefixedPrompt],
+    ])
+    try Data(("\(metadata)\n\(started)\n" + String(decoding: prefixedRecord, as: UTF8.self) + "\n").utf8)
+        .write(to: prefixedURL)
+    let prefixedReader = CodexTaskProgressReader(rolloutURLsProvider: { [prefixedURL] },
+        threadTitlesOverride: [:], unreadThreadIDsOverride: [],
+        orcaTitleReader: OrcaTaskTitleReader { try? response([agent(legacyID, "带前缀会话标题")]) })
+    let prefixedItems = prefixedReader.readResult(at: now).allItems
+    record("prefixed-worker-id-with-crlf", prefixedItems.first?.title == "带前缀会话标题"
+        && prefixedItems.first?.target?.orcaSessionID == legacyID)
     return failures
+}
+
+func runOrcaTaskTitleSelfTest() {
+    do {
+        let failures = try orcaTaskTitleFailures(now: Date(timeIntervalSince1970: 1_800_000_000))
+        guard failures.isEmpty else {
+            fputs("orca-task-titles-self-test: failed: \(failures.joined(separator: ", "))\n", stderr)
+            exit(1)
+        }
+        print("orca-task-titles-self-test: passed; worker-identity=pass; rename=pass; fallback=pass; no-live-runtime")
+        exit(0)
+    } catch {
+        fputs("orca-task-titles-self-test: fixture failure: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
 }
 
 private func codexTerminalVisibilityFailures() throws -> [String] {

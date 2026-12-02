@@ -58,6 +58,10 @@ echo "检查任务进度自测入口..."
 "$BIN" --self-test-task-progress \
   | /usr/bin/grep -q 'task-progress-self-test:.*incremental=19/19;.*pi=10/10;.*navigation=28/28;.*icons=4/4'
 echo "检查 Pi 桥接扩展事件..."
+echo "检查 Orca 任务标题与只读传输回归..."
+"$BIN" --self-test-orca-task-titles \
+  | /usr/bin/grep -q 'orca-task-titles-self-test: passed'
+node "$ROOT/scripts/test-orca-task-titles.cjs"
 for EVENT in \
   session_start before_agent_start agent_start ui_prompt_start ui_prompt_end \
   turn_end agent_before_settle agent_settled session_shutdown; do

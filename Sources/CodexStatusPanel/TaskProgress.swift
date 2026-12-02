@@ -891,7 +891,8 @@ final class CodexTaskProgressReader {
         guard let line = message.components(separatedBy: .newlines).first(where: {
             $0.hasPrefix(prefix)
         }) else { return nil }
-        return UUID(uuidString: String(line.dropFirst(prefix.count)))?.uuidString.lowercased()
+        let value = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return OrcaTaskTitleReader.normalizedSessionID(value)
     }
 
     private static func taskTitle(from rawMessage: String) -> String? {

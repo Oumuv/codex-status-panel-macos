@@ -83,6 +83,7 @@ function runSwiftOfflineChecks() {
         const rejected = [
             ['--self-test-task-progress', ...online], [...online, '--self-test-task-progress'],
             ['--self-test-orca-navigation', ...online], [...online, '--render-preview', '/tmp/no-output.png'],
+            ['--self-test-orca-task-titles', ...online],
             [...online, '--fixture-panel-config', '/tmp/no-config.json'], [...online, '--fixture-preferences', '{}'],
             [...online, '--preview-task', 'running'], [...online, '--collapsed'],
             [...online, '--resolve-orca-task', threadID, '/fixture'], [...online, ...online],
@@ -109,6 +110,7 @@ function runSwiftOfflineChecks() {
 func reportPanelConfigWarnings() { print("unexpected-config-call") }
 func configurePanelFixtures(arguments: [String], cliFlags: Set<String>) {}
 func runOrcaNavigationSelfTest() -> Never { print("unexpected-self-test-call"); exit(0) }
+func runOrcaTaskTitleSelfTest() -> Never { print("unexpected-self-test-call"); exit(0) }
 func runOrcaNavigationDiagnostic(target: TaskProgressTarget, mode: String, allowHistoryRead: Bool) -> Never {
     let record: [String: Any] = ["mode": mode, "threadID": target.threadID as Any? ?? NSNull(),
         "workingDirectory": target.workingDirectory as Any? ?? NSNull(),

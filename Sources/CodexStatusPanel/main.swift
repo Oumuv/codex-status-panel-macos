@@ -56,6 +56,7 @@ let cliFlags: Set<String> = Set([
     "--self-test-usage-provider",
     "--self-test-market-data",
     "--self-test-orca-navigation",
+    "--self-test-orca-task-titles",
     "--print-panel-config",
     "--print-task-progress",
     "--render-preview",
@@ -76,6 +77,9 @@ if CommandLine.arguments.contains(where: {
 
 if CommandLine.arguments.contains("--self-test-orca-navigation") {
     runOrcaNavigationSelfTest()
+}
+if CommandLine.arguments.contains("--self-test-orca-task-titles") {
+    runOrcaTaskTitleSelfTest()
 }
 for flag in PanelCommandLine.navigationFlags {
     let values = CommandLine.arguments.filter { $0 != "--allow-orca-history-read" }
