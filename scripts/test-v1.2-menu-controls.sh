@@ -14,9 +14,8 @@ RELEASE_BUILDER="$ROOT/scripts/build-release.sh"
 TMP_HOME="$(mktemp -d)"
 trap 'rm -rf "$TMP_HOME"' EXIT
 
-# FileManager and CFPreferences must both resolve inside the disposable home.
+# Temporary paths are only filesystem fixtures; preferences are injected in memory.
 export HOME="$TMP_HOME"
-export CFFIXED_USER_HOME="$TMP_HOME"
 export ZDOTDIR="$TMP_HOME"
 export TMPDIR="$TMP_HOME/tmp/"
 export CODEX_HOME="$TMP_HOME/.codex"
@@ -26,6 +25,9 @@ unset CODEX_STATUS_PANEL_CONFIG CODEX_PANEL_CONFIG \
   CODEX_STATUS_PANEL_STATE_FILE CODEX_PANEL_STATE_FILE \
   CODEX_STATUS_PANEL_HEALTH_FILE CODEX_PANEL_HEALTH_FILE \
   CODEX_STATUS_PANEL_PI_STATE_DIR CODEX_STATUS_PANEL_TASK_ROLLOUT_FILE CODEX_BIN
+export CODEX_STATUS_PANEL_CONFIG="$TMP_HOME/panel-config.json"
+/bin/cp "$ROOT/Resources/default-panel-config.json" "$CODEX_STATUS_PANEL_CONFIG"
+FIXTURE_ARGS=(--fixture-panel-config "$CODEX_STATUS_PANEL_CONFIG")
 
 EXPECTED_VERSION="$(
   /usr/bin/plutil -extract CFBundleShortVersionString raw "$INFO_PLIST"
@@ -38,6 +40,8 @@ EXPECTED_AUTOMATION_USAGE="$(
 )"
 
 "$ROOT/scripts/build.sh" >/dev/null
+echo "检查离线配置与内存偏好隔离..."
+zsh "$ROOT/scripts/test-v1.3-offline-fixtures.sh" "$BIN"
 
 echo "检查第三方用量 Provider 自测入口..."
 "$BIN" --self-test-usage-provider \
@@ -54,6 +58,10 @@ echo "检查任务进度自测入口..."
 "$BIN" --self-test-task-progress \
   | /usr/bin/grep -q 'task-progress-self-test:.*incremental=19/19;.*pi=10/10;.*navigation=28/28;.*icons=4/4'
 echo "检查 Pi 桥接扩展事件..."
+echo "检查 Orca 任务标题与只读传输回归..."
+"$BIN" --self-test-orca-task-titles \
+  | /usr/bin/grep -q 'orca-task-titles-self-test: passed'
+node "$ROOT/scripts/test-orca-task-titles.cjs"
 for EVENT in \
   session_start before_agent_start agent_start ui_prompt_start ui_prompt_end \
   turn_end agent_before_settle agent_settled session_shutdown; do
@@ -66,7 +74,7 @@ echo "检查认证回退自测入口..."
 "$BIN" --self-test-authentication-fallback \
   | /usr/bin/grep -q 'authentication-fallback-self-test:.*presentation=3/3'
 echo "检查版本号..."
-PANEL_CONFIG_OUTPUT="$("$BIN" --print-panel-config)"
+PANEL_CONFIG_OUTPUT="$("$BIN" --print-panel-config "${FIXTURE_ARGS[@]}")"
 /usr/bin/grep -q \
   "version=${EXPECTED_VERSION}.*stockPricesEnabled=.*cryptoSeconds=5.*stockSeconds=30" \
   <<<"$PANEL_CONFIG_OUTPUT"
@@ -98,18 +106,15 @@ if /usr/bin/grep -q '"marketPricesEnabled":false' "$INSTALLER" "$CHECKER"; then
   echo "安装或检查脚本仍把用户行情开关硬编码为关闭" >&2
   exit 1
 fi
-echo "检查手动启动用户配置读取..."
-USER_CONFIG_DIR="$TMP_HOME/Library/Application Support/io.github.mayday-materials.codex-status-panel"
-/bin/mkdir -p "$USER_CONFIG_DIR"
-/bin/cp "$ROOT/Resources/default-panel-config.json" "$USER_CONFIG_DIR/panel-config.json"
-/usr/bin/plutil -replace theme.id -string codex-user-config-test "$USER_CONFIG_DIR/panel-config.json"
-"$BIN" --print-panel-config \
+echo "检查显式配置 fixture 读取与诊断脱敏..."
+/usr/bin/plutil -replace theme.id -string codex-user-config-test "$CODEX_STATUS_PANEL_CONFIG"
+"$BIN" --print-panel-config "${FIXTURE_ARGS[@]}" \
   | /usr/bin/grep -q 'theme=codex-user-config-test'
 /usr/bin/plutil -replace usageProvider.baseUrl -string https://example.com \
-  "$USER_CONFIG_DIR/panel-config.json"
+  "$CODEX_STATUS_PANEL_CONFIG"
 /usr/bin/plutil -replace usageProvider.apiKey -string self-test-panel-secret \
-  "$USER_CONFIG_DIR/panel-config.json"
-CONFIG_OUTPUT="$("$BIN" --print-panel-config)"
+  "$CODEX_STATUS_PANEL_CONFIG"
+CONFIG_OUTPUT="$("$BIN" --print-panel-config "${FIXTURE_ARGS[@]}")"
 if /usr/bin/grep -q \
   'self-test-panel-secret\|https://example.com' <<<"$CONFIG_OUTPUT"; then
   echo "配置诊断输出泄露了 Provider URL 或 API Key" >&2

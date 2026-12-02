@@ -6,6 +6,136 @@ import CoreGraphics
 import Darwin
 import Dispatch
 import Foundation
+
+func runOrcaNavigationSelfTest() -> Never {
+    var failures: [String] = []
+    var checks = 0
+    func check(_ name: String, _ condition: Bool) {
+        checks += 1
+        if !condition { failures.append(name) }
+    }
+    let echo = NavigationCommand.run(executable: URL(fileURLWithPath: "/bin/echo"), arguments: ["navigation"])
+    check("stdout", echo.status == 0 && String(data: echo.output, encoding: .utf8) == "navigation\n")
+    let start = ProcessInfo.processInfo.systemUptime
+    let timeout = NavigationCommand.run(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], timeout: 0.1)
+    check("timeout", timeout.failure == "timedOut" && ProcessInfo.processInfo.systemUptime - start < 2)
+    let cancelled = NavigationCommand.run(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], isCancelled: { true })
+    check("cancellation", cancelled.failure == "cancelled")
+    let overflow = NavigationCommand.run(executable: URL(fileURLWithPath: "/usr/bin/yes"), arguments: [], maximumOutputBytes: 1024)
+    check("output-bound", overflow.failure == "outputTooLarge")
+    let errorOutput = NavigationCommand.run(executable: URL(fileURLWithPath: "/usr/bin/perl"), arguments: ["-e", "print STDERR 'x' x 32000; print 'ok'"])
+    check("stderr-drained", errorOutput.status == 0 && String(data: errorOutput.output, encoding: .utf8) == "ok")
+    check("invalid-json", (try? JSONDecoder().decode(OrcaNavigationResult.self, from: Data("invalid".utf8))) == nil)
+    let first = TaskProgressTarget(threadID: "00000000-0000-4000-8000-000000000001", client: .orca,
+                                   workingDirectory: "/fixture", rolloutPath: "", orcaSessionID: "first")
+    let second = TaskProgressTarget(threadID: "00000000-0000-4000-8000-000000000002", client: .orca,
+                                    workingDirectory: "/fixture", rolloutPath: "", orcaSessionID: "second")
+    let items = TaskProgressSnapshot.displaying([
+        TaskProgressItem(title: "same title", kind: .running, target: first),
+        TaskProgressItem(title: "same title", kind: .running, target: second),
+    ]).items
+    check("same-title-identities", items.count == 2 && items[0].target?.orcaSessionID != items[1].target?.orcaSessionID)
+    check("explicit-native-chat", TaskWindowNavigator.usesOrcaChatNavigation(for: first))
+    let terminal = TaskProgressTarget(threadID: first.threadID, client: .cli,
+                                     workingDirectory: "/fixture", rolloutPath: "", orcaSessionID: first.orcaSessionID)
+    check("terminal-session-hint-does-not-reroute", !TaskWindowNavigator.usesOrcaChatNavigation(for: terminal))
+    let gate = OrcaNavigationGate()
+    check("first-focus-admitted", gate.begin())
+    gate.finish(OrcaNavigationResult(outcome: "timedOut", runtimeID: "old", appPID: 42,
+                                    requestSent: true, mutationUncertain: true))
+    check("timeout-blocks-next-focus", !gate.begin())
+    gate.finish(OrcaNavigationResult(outcome: "requested", runtimeID: "new", appPID: 43,
+                                    requestSent: true, mutationUncertain: false))
+    check("late-response-and-new-identity-do-not-unblock", !gate.begin())
+    let unsent = OrcaNavigationGate()
+    check("unsent-focus-admitted", unsent.begin())
+    unsent.finish(OrcaNavigationResult(outcome: "unavailable", requestSent: false, mutationUncertain: false))
+    check("unsent-focus-can-retry", unsent.begin())
+    check("experiment-default-on", OrcaNavigationExperiment.isEnabled(environment: [:]))
+    check("experiment-explicit-one", OrcaNavigationExperiment.isEnabled(environment: [OrcaNavigationExperiment.environmentKey: "1"]))
+    check("experiment-disabled-when-zero", !OrcaNavigationExperiment.isEnabled(environment: [OrcaNavigationExperiment.environmentKey: "0"]))
+    guard failures.isEmpty else {
+        fputs("orca-navigation-self-test: failed \(failures.joined(separator: ","))\n", stderr)
+        exit(1)
+    }
+    print("orca-navigation-self-test: \(checks)/\(checks) passed")
+    exit(0)
+}
+
+func runOrcaNavigationDiagnostic(target: TaskProgressTarget, mode: String, allowHistoryRead: Bool = false) -> Never {
+    let refusal: OrcaNavigationResult?
+    if !OrcaNavigationExperiment.isEnabled() {
+        refusal = OrcaNavigationResult(outcome: "experimentDisabled", requestSent: false, mutationUncertain: false)
+    } else if !allowHistoryRead {
+        refusal = OrcaNavigationResult(outcome: "privacyConsentRequired", requestSent: false, mutationUncertain: false)
+    } else {
+        refusal = nil
+    }
+    if let refusal {
+        if let data = try? JSONEncoder().encode(refusal), let text = String(data: data, encoding: .utf8) { print(text) }
+        fputs("\(refusal.message)\n", stderr)
+        exit(1)
+    }
+    let application = NSApplication.shared
+    application.setActivationPolicy(.accessory)
+    let navigator = TaskWindowNavigator()
+    var finished: OrcaNavigationResult?
+    var clicks = 0
+    navigator.onOrcaNavigation = { finished = $0 }
+    var window: NSWindow?
+    if mode == "--verify-orca-task-click" {
+        application.setActivationPolicy(.regular)
+        application.finishLaunching()
+        let size = panelSizeForTaskRows(1, showsMarketPrices: false)
+        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.title = "Orca Navigation Verification"
+        let view = QuotaPanelView(frame: NSRect(origin: .zero, size: size))
+        view.pointerSide = .bottom
+        view.showsMarketPrices = false
+        view.showsStockPrices = false
+        let item = TaskProgressItem(title: "Orca navigation verification", kind: .running, target: target)
+        view.applyTaskProgress(TaskProgressReadResult(allItems: [item], snapshot: .displaying([item])))
+        view.onOpenTask = { item in
+            guard let target = item.target else { return }
+            clicks += 1
+            navigator.open(target, allowHistoryRead: allowHistoryRead)
+        }
+        panel.contentView = view
+        panel.center()
+        panel.orderFrontRegardless()
+        panel.displayIfNeeded()
+        window = panel
+        let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
+                          width: size.width - panelHorizontalCanvasInset * 2,
+                          height: size.height - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
+        let row = taskProgressRowRect(index: 0, in: body)
+        let screenPoint = panel.convertPoint(toScreen: view.convert(CGPoint(x: row.midX, y: row.midY), to: nil))
+        print("verification-window: pid=\(ProcessInfo.processInfo.processIdentifier); id=\(panel.windowNumber); click-screen=\(screenPoint.x),\(screenPoint.y); timeout=90s")
+        fflush(stdout)
+    } else if mode == "--navigate-orca-task" {
+        navigator.open(target, allowHistoryRead: allowHistoryRead)
+    } else {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = OrcaTaskNavigator.perform(target, focus: false, allowHistoryRead: allowHistoryRead)
+            DispatchQueue.main.async { finished = result }
+        }
+    }
+    let deadline = Date().addingTimeInterval(window == nil ? 25 : 90)
+    while finished == nil && Date() < deadline {
+        if let event = application.nextEvent(matching: .any, until: Date().addingTimeInterval(0.05), inMode: .default, dequeue: true) {
+            application.sendEvent(event)
+        }
+        application.updateWindows()
+    }
+    window?.orderOut(nil)
+    let result = finished ?? OrcaNavigationResult(outcome: "timedOut")
+    if let data = try? JSONEncoder().encode(result), let text = String(data: data, encoding: .utf8) { print(text) }
+    if window != nil { print("title-click-count: \(clicks)") }
+    exit(["resolved", "requested"].contains(result.outcome) ? 0 : 1)
+}
 import QuartzCore
 
 func printQuotaOnce() -> Never {
@@ -111,6 +241,38 @@ func printTaskProgressOnce() -> Never {
         "\(index + 1):\(item.title)[\(item.kind.rawValue)]"
     }.joined(separator: " | ")
     print("task-progress: count=\(snapshot.items.count) \(details)")
+    exit(0)
+}
+
+func runPanelConfigurationSelfTest() -> Never {
+    var checks = 0
+    for configured in [false, true] {
+        var config = PanelConfig.fallback
+        config.widgets.cryptoPrices = configured
+        config.widgets.stockPrices = !configured
+        for environmentValue in [nil, "true", "false"] as [String?] {
+            var environment: [String: String] = [:]
+            if let value = environmentValue {
+                environment["CODEX_STATUS_PANEL_SHOW_MARKET_PRICES"] = value
+                environment["CODEX_STATUS_PANEL_SHOW_STOCK_PRICES"] = value
+            }
+            for stored in [nil, false, true] as [Bool?] {
+                var reads: [String] = []
+                let result = resolvedPanelDisplaySettings(for: config, environment: environment) {
+                    reads.append($0)
+                    return stored
+                }
+                guard result.marketPrices == (stored ?? environmentValue.map { $0 == "true" } ?? configured),
+                      result.stockPrices == (stored ?? environmentValue.map { $0 == "true" } ?? !configured),
+                      reads == [marketPricesPreferenceKey, stockPricesPreferenceKey] else {
+                    fputs("panel-configuration-self-test: preference priority failed\n", stderr)
+                    exit(1)
+                }
+                checks += 1
+            }
+        }
+    }
+    print("panel-configuration-self-test: passed; priority=\(checks)/\(checks); preferences=memory")
     exit(0)
 }
 
@@ -230,7 +392,8 @@ func runMenuControlsSelfTest() -> Never {
         ) == "Codex 状态面板：Sub2API 未连接",
         panelConfigFileURL.path.hasSuffix("default-panel-config.json")
             || panelConfigFileURL.path.hasSuffix("/panel-config.json"),
-        editablePanelConfigFileURL.path.hasSuffix("/panel-config.json"),
+        editablePanelConfigFileURL == panelConfigFileURL
+            || editablePanelConfigFileURL.path.hasSuffix("/panel-config.json"),
     ]
 
     guard checks.allSatisfy({ $0 }) else {
@@ -1153,23 +1316,25 @@ func runPlacementSelfTest() -> Never {
         let screenRect: NSRect
     }
 
+    // Gap checks need enough headroom regardless of the enabled display widgets.
+    let gapPanelSize = NSSize(width: 232, height: 143)
     let cases = [
         TestCase(
             name: "built-in-display",
             petRect: NSRect(x: 1_110, y: 318, width: 163, height: 170),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: 0, y: 0, width: 1_512, height: 982)
         ),
         TestCase(
             name: "external-negative-origin",
             petRect: NSRect(x: -554, y: 500, width: 163, height: 170),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: -1_920, y: -98, width: 1_920, height: 1_080)
         ),
         TestCase(
             name: "scaled-pet",
             petRect: NSRect(x: 420, y: 260, width: 204, height: 213),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: 0, y: 0, width: 1_920, height: 1_080)
         ),
         TestCase(
@@ -1181,20 +1346,22 @@ func runPlacementSelfTest() -> Never {
         TestCase(
             name: "left-screen-edge",
             petRect: NSRect(x: 8, y: 180, width: 80, height: 100),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: 0, y: 0, width: 1_280, height: 720)
         ),
         TestCase(
             name: "right-screen-edge",
             petRect: NSRect(x: 1_192, y: 180, width: 80, height: 100),
-            panelSize: expandedPanelSize,
+            panelSize: gapPanelSize,
             screenRect: NSRect(x: 0, y: 0, width: 1_280, height: 720)
         ),
     ]
 
     for test in cases {
+        // Preserve headroom at the original 14pt fixture position for any configured gap.
+        let petRect = test.petRect.offsetBy(dx: 0, dy: 14 - panelPetGap)
         let placement = panelPlacement(
-            petVisibleRect: test.petRect,
+            petVisibleRect: petRect,
             panelSize: test.panelSize,
             screenVisibleFrame: test.screenRect
         )
@@ -1210,6 +1377,46 @@ func runPlacementSelfTest() -> Never {
 
     let primaryScreen = NSRect(x: 0, y: 0, width: 1_512, height: 982)
     let secondaryScreen = NSRect(x: -1_920, y: -98, width: 1_920, height: 1_080)
+    // Keep the unclamped origin at 680, exactly 7pt above the screen limit.
+    let clampedPetY = 514 - panelPetGap
+    let clampedCases: [(test: TestCase, expectedOrigin: NSPoint)] = [
+        (
+            TestCase(
+                name: "tall-panel-primary-screen",
+                petRect: NSRect(x: 1_110, y: clampedPetY, width: 163, height: 170),
+                panelSize: NSSize(width: 232, height: 301),
+                screenRect: primaryScreen
+            ),
+            NSPoint(x: 1_075.5, y: 673)
+        ),
+        (
+            TestCase(
+                name: "tall-panel-negative-origin",
+                petRect: NSRect(x: -554, y: clampedPetY, width: 163, height: 170),
+                panelSize: NSSize(width: 232, height: 301),
+                screenRect: secondaryScreen
+            ),
+            NSPoint(x: -588.5, y: 673)
+        ),
+    ]
+    for (test, expectedOrigin) in clampedCases {
+        let placement = panelPlacement(
+            petVisibleRect: test.petRect,
+            panelSize: test.panelSize,
+            screenVisibleFrame: test.screenRect
+        )
+        let frame = NSRect(origin: placement.origin, size: test.panelSize)
+        guard placement.origin == expectedOrigin,
+              frame.maxY == 974,
+              test.screenRect.insetBy(dx: 8, dy: 8).contains(frame),
+              placement.pointerCenterX == 116,
+              abs(placement.centerError) <= 0.01,
+              placement.actualGap == frame.minY + pointerTipBottomInset - test.petRect.maxY,
+              abs(placement.actualGap - (panelPetGap - 7)) <= 0.01 else {
+            fputs("\(test.name): expected origin=\(expectedOrigin) and 8pt screen margin, got \(placement)\n", stderr)
+            exit(1)
+        }
+    }
     let standaloneSize = NSSize(width: 232, height: 143)
     let savedSecondaryOrigin = NSPoint(x: -500, y: 400)
     guard standalonePanelOrigin(
@@ -1283,7 +1490,7 @@ func runPlacementSelfTest() -> Never {
         exit(1)
     }
 
-    print("placement-self-test: 13/13 passed; standalone=3/3; legacy-state=pass; compact-state=pass; anchor-state=pass; self-window=pass; gap=14.0; centerError=0.0")
+    print("placement-self-test: 13/13 passed; standalone=3/3; legacy-state=pass; compact-state=pass; anchor-state=pass; self-window=pass; gap=\(String(format: "%.1f", panelPetGap)); centerError=0.0; screen-clamp=2/2")
     exit(0)
 }
 
@@ -1361,7 +1568,8 @@ private func taskProgressIncrementalFailures(now: Date) throws -> [String] {
         CodexTaskProgressReader(
             rolloutURLsProvider: urls,
             threadTitlesOverride: [:],
-            unreadThreadIDsOverride: []
+            unreadThreadIDsOverride: [],
+            orcaTitleReader: OrcaTaskTitleReader { nil }
         )
     }
 
@@ -1724,7 +1932,9 @@ private func orcaTaskTitleFailures(now: Date) throws -> [String] {
     }
     let reader = makeReader(urls)
     let expected = Set(["核实标准 UniApp 构建", "构建独立安卓离线界面测试 APK", "任务正文 2"])
-    record("exact-worker-id-not-coordinator", Set(reader.readResult(at: now).allItems.map(\.title)) == expected)
+    let workerItems = reader.readResult(at: now).allItems
+    record("exact-worker-id-not-coordinator", Set(workerItems.map(\.title)) == expected
+        && Set(workerItems.compactMap { $0.target?.orcaSessionID }) == Set([firstID, secondID, unknownID]))
     record("one-query-for-multiple-workers", loads == 1)
     _ = reader.readResult(at: now.addingTimeInterval(1))
     record("query-is-throttled", loads == 1)
@@ -1836,7 +2046,37 @@ private func orcaTaskTitleFailures(now: Date) throws -> [String] {
     ])
     record("ambiguous-thread-title-is-not-guessed", OrcaTaskTitleReader.titles(from: ambiguousData)?
         .byThreadID.isEmpty == true)
+    let prefixedURL = directory.appendingPathComponent("prefixed-worker.jsonl")
+    let prefixedPrompt = "You are working inside Orca, a multi-agent IDE.\r\n"
+        + "Your coordinator's Orca session ID is: orca_session_id:\(firstID)\r\n"
+        + "Your Orca session ID is: orca_session_id:\(legacyID)\r\n=== TASK ===\r\n任务正文"
+    let prefixedRecord = try JSONSerialization.data(withJSONObject: [
+        "type": "event_msg", "payload": ["type": "user_message", "message": prefixedPrompt],
+    ])
+    try Data(("\(metadata)\n\(started)\n" + String(decoding: prefixedRecord, as: UTF8.self) + "\n").utf8)
+        .write(to: prefixedURL)
+    let prefixedReader = CodexTaskProgressReader(rolloutURLsProvider: { [prefixedURL] },
+        threadTitlesOverride: [:], unreadThreadIDsOverride: [],
+        orcaTitleReader: OrcaTaskTitleReader { try? response([agent(legacyID, "带前缀会话标题")]) })
+    let prefixedItems = prefixedReader.readResult(at: now).allItems
+    record("prefixed-worker-id-with-crlf", prefixedItems.first?.title == "带前缀会话标题"
+        && prefixedItems.first?.target?.orcaSessionID == legacyID)
     return failures
+}
+
+func runOrcaTaskTitleSelfTest() {
+    do {
+        let failures = try orcaTaskTitleFailures(now: Date(timeIntervalSince1970: 1_800_000_000))
+        guard failures.isEmpty else {
+            fputs("orca-task-titles-self-test: failed: \(failures.joined(separator: ", "))\n", stderr)
+            exit(1)
+        }
+        print("orca-task-titles-self-test: passed; worker-identity=pass; rename=pass; fallback=pass; no-live-runtime")
+        exit(0)
+    } catch {
+        fputs("orca-task-titles-self-test: fixture failure: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
 }
 
 private func codexTerminalVisibilityFailures() throws -> [String] {
@@ -1865,7 +2105,8 @@ private func codexTerminalVisibilityFailures() throws -> [String] {
         CodexTaskProgressReader(
             rolloutURLsProvider: { [url] },
             threadTitlesOverride: [:],
-            unreadThreadIDsOverride: unreadIDs
+            unreadThreadIDsOverride: unreadIDs,
+            orcaTitleReader: OrcaTaskTitleReader { nil }
         )
     }
 
@@ -2835,6 +3076,21 @@ func runTaskProgressSelfTest() -> Never {
         hoverView.interactionTarget(at: .zero) == nil,
         repeatedHoverIsBounded,
     ]
+    let clickableKinds: [TaskProgressKind] = [.failed, .running, .reading, .waitingForInput, .completed]
+    for kind in clickableKinds {
+        guard let center = hoverView.taskBallCenter(for: kind),
+              hoverView.interactionTarget(at: center) == .ball(kind),
+              hoverView.hitTest(center) === hoverView,
+              hoverView.interactionTarget(at: center.applying(CGAffineTransform(translationX: 16.1, y: 0))) == nil else {
+            fputs("task ball click hit-test failed: \(kind)\n", stderr)
+            exit(1)
+        }
+        hoverView.prepareTaskBallClickPreview(for: kind, reduceMotion: true)
+    }
+    guard hoverView.taskBallClickAnimationCounts.values.allSatisfy({ $0 == 0 }) else {
+        fputs("reduced-motion ball feedback must be static\n", stderr)
+        exit(1)
+    }
     hoverView.isCollapsed = true
     guard interactionChecks.allSatisfy({ $0 }), hoverView.hoveredInteraction == nil,
           hoverView.interactionAnimationCount == 0,
@@ -3125,6 +3381,24 @@ func runTaskScrollSelfTest() -> Never {
               && keys.filter { $0 == "ambientGlow" }.count == 2
               && !keys.contains("entranceScan") && !keys.contains("entranceGlow"))
     }
+    func textLayers(_ layer: CALayer) -> [CATextLayer] {
+        let current = (layer as? CATextLayer).map { [$0] } ?? []
+        return current
+            + (layer.sublayers ?? []).flatMap(textLayers)
+            + (layer.mask.map(textLayers) ?? [])
+    }
+    for kind in [TaskProgressKind.reading, .running, .waitingForInput, .completed, .failed, .idle] {
+        let row = TaskAttentionRowView(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        row.update(kind: kind, text: "Preview fixture", animationsEnabled: false)
+        row.preparePreviewFrame(contentsScale: 2)
+        for pass in 0..<4 {
+            row.needsLayout = true
+            row.layoutSubtreeIfNeeded()
+            let layers = textLayers(row.layer!)
+            check("preview-text-scale-\(kind.rawValue)-\(pass)",
+                  layers.count == 5 && layers.allSatisfy { $0.contentsScale == 2 })
+        }
+    }
     weak var releasedView: QuotaPanelView?
     autoreleasepool {
         let temporary = QuotaPanelView(frame: view.frame, marketPricesEnabled: false,
@@ -3224,6 +3498,70 @@ func runTaskBallAnimationSelfTest() -> Never {
         }.count >= 8
     }) { failures.append("particle-presentation-motion") }
 
+    func checkClickCenters(_ phase: String, times: [Double], wave: Bool, scale: CGFloat) {
+        view.setTaskAnimationsEnabled(false)
+        view.setTaskAnimationsEnabled(true)
+        if wave {
+            let completion = items.first { $0.kind == .completed }!
+            view.applyTaskProgress(result(items), events: [TaskAttentionEvent(
+                taskID: taskAttentionIdentifier(for: completion)!, previousKind: .running, item: completion)])
+        }
+        for kind in kinds { view.playTaskBallClick(for: kind, reduceMotion: false) }
+        guard let root = view.layer else { failures.append("click-center-no-root"); return }
+        let start = CACurrentMediaTime()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        root.speed = 0
+        root.timeOffset = start
+        root.sublayerTransform = CATransform3DMakeScale(scale, scale, 1)
+        for layer in view.taskBallMotionLayers {
+            for key in ["ambient", "entrance", "completionWave"] {
+                if let animation = layer.animation(forKey: key)?.copy() as? CAAnimation {
+                    animation.beginTime = start
+                    layer.add(animation, forKey: key)
+                }
+            }
+        }
+        CATransaction.commit()
+        var centers: [TaskProgressKind: [CGPoint]] = [:]
+        for time in times {
+            root.timeOffset = start + time
+            settle(0.035)
+            let geometry = view.taskBallClickPresentationCenters
+            for kind in kinds {
+                guard let sample = geometry[kind], sample.rings.count == 5,
+                      sample.origins.count == 8 else {
+                    failures.append("click-center-missing-\(phase)-\(kind.rawValue)")
+                    continue
+                }
+                centers[kind, default: []].append(sample.ball)
+                let ringError = sample.rings.map { hypot($0.x - sample.ball.x, $0.y - sample.ball.y) }.max()!
+                let originError = sample.origins.map { hypot($0.x - sample.ball.x, $0.y - sample.ball.y) }.max()!
+                let circleDelta = sample.circleDeltas.max() ?? .infinity
+                print(String(format: "click-center: %@ %@ scale=%.2f t=%.3f ring=%.4fpt origin=%.4fpt circle=%.4fpt",
+                             phase, kind.rawValue, scale, time, ringError, originError, circleDelta))
+                if max(ringError, originError, circleDelta) > 0.5 || sample.circleDeltas.count != 2 {
+                    failures.append("click-center-\(phase)-\(kind.rawValue)-\(time)")
+                }
+            }
+        }
+        for kind in wave ? kinds.filter({ $0 != .completed }) : [.running, .failed] {
+            let samples = centers[kind, default: []]
+            let displacement = samples.flatMap { first in samples.map { hypot($0.x - first.x, $0.y - first.y) } }.max() ?? 0
+            print(String(format: "click-motion: %@ %@ scale=%.2f displacement=%.4fpt", phase, kind.rawValue, scale, displacement))
+            if displacement < 0.5 { failures.append("click-center-no-motion-\(phase)-\(kind.rawValue)") }
+        }
+        root.speed = 1
+        root.timeOffset = 0
+        root.sublayerTransform = CATransform3DIdentity
+        view.setTaskAnimationsEnabled(false)
+        view.setTaskAnimationsEnabled(true)
+        settle(0.05)
+    }
+    checkClickCenters("ambient", times: [0.02, 0.248, 0.496, 0.75, 1.05], wave: false, scale: 1)
+    checkClickCenters("completion-wave", times: [0.02, 0.16, 0.28, 0.40, 0.55, 0.70, 1.05], wave: true, scale: 1)
+    checkClickCenters("scaled-wave", times: [0.02, 0.16, 0.28, 0.40, 0.55, 0.70, 1.05], wave: true, scale: 1.25)
+
     let interactionBody = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
                                  width: size.width - panelHorizontalCanvasInset * 2,
                                  height: size.height - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
@@ -3246,6 +3584,101 @@ func runTaskBallAnimationSelfTest() -> Never {
         failures.append("interaction-click")
     }
 
+    func clickBall(_ kind: TaskProgressKind) {
+        guard let center = view.taskBallCenter(for: kind),
+              let click = NSEvent.mouseEvent(
+                with: .leftMouseDown, location: view.convert(center, to: nil),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil,
+                eventNumber: 2, clickCount: 1, pressure: 1
+              ) else {
+            failures.append("ball-click-event-\(kind.rawValue)")
+            return
+        }
+        view.mouseDown(with: click)
+    }
+    func layerCount(_ layer: CALayer?) -> Int {
+        guard let layer else { return 0 }
+        return 1 + (layer.sublayers ?? []).map { layerCount($0) }.reduce(0, +)
+    }
+    let clickLayerCount = layerCount(view.layer)
+    for kind in kinds { clickBall(kind) }
+    if view.activeTaskBallClicks != Set(kinds)
+        || !kinds.allSatisfy({ view.taskBallClickAnimationCounts[$0] == 13 })
+        || !view.taskBallClicksAreFinite {
+        failures.append("five-ball-click-feedback")
+    }
+    settle(0.25)
+    let clickOpacities = view.taskBallClickOpacities
+    settle(0.25)
+    if !kinds.allSatisfy({ clickOpacities[$0, default: 0] > 0.1
+        && abs(view.taskBallClickOpacities[$0, default: 0] - clickOpacities[$0, default: 0]) > 0.01 }) {
+        failures.append("ball-click-presentation-not-moving")
+    }
+    for _ in 0..<100 { clickBall(.running) }
+    if layerCount(view.layer) != clickLayerCount
+        || view.taskBallClickAnimationCounts[.running] != 13 || openedTasks != 1 {
+        failures.append("ball-click-bounded-no-navigation")
+    }
+    settle(0.65)
+    if view.activeTaskBallClicks != [.running]
+        || view.taskBallClickAnimationCounts[.running] != 13 {
+        failures.append("ball-click-stale-deadline")
+    }
+    settle(0.55)
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("ball-click-deadline")
+    }
+    clickBall(.failed)
+    view.isHidden = true
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("ball-click-hidden-cleanup")
+    }
+    view.isHidden = false
+    settle(0.1)
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-no-replay") }
+    for kind in kinds { view.playTaskBallClick(for: kind, reduceMotion: true) }
+    settle(0.1)
+    if view.activeTaskBallClicks != Set(kinds)
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 })
+        || !kinds.allSatisfy({ view.taskBallClickOpacities[$0, default: 0] > 0.1 }) {
+        failures.append("ball-click-reduced-static")
+    }
+    settle(0.25)
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickOpacities.values.contains(where: { $0 > 0 }) {
+        failures.append("ball-click-reduced-deadline")
+    }
+    clickBall(.reading)
+    NSWorkspace.shared.notificationCenter.post(
+        name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("ball-click-accessibility-change-cleanup")
+    }
+    let accessibleBalls = view.subviews.flatMap { [$0] + $0.subviews }
+        .filter { $0.accessibilityRole() == .button }
+    if accessibleBalls.count != 5 || !accessibleBalls.allSatisfy({ $0.accessibilityPerformPress() })
+        || view.activeTaskBallClicks != Set(kinds) {
+        failures.append("ball-click-accessibility-press")
+    }
+    view.reloadPanelConfiguration()
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-config-cleanup") }
+    clickBall(.failed)
+    window.orderOut(nil)
+    // Deliver the visibility notification deterministically in this manual event loop.
+    NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+    settle(0.1)
+    if !view.activeTaskBallClicks.isEmpty
+        || view.taskBallClickAnimationCounts.values.contains(where: { $0 != 0 }) {
+        failures.append("ball-click-occlusion-cleanup")
+    }
+    window.orderFrontRegardless()
+    settle(0.15)
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-window-no-replay") }
+
     let completion = items.first { $0.kind == .completed }!
     let event = TaskAttentionEvent(taskID: taskAttentionIdentifier(for: completion)!,
                                    previousKind: .running, item: completion)
@@ -3253,32 +3686,48 @@ func runTaskBallAnimationSelfTest() -> Never {
     let celebrationStart = CACurrentMediaTime()
     settle(0.2)
     if !view.isTaskCelebrationActive { failures.append("celebration-start") }
+    clickBall(.completed)
     let extraRunning = TaskProgressItem(title: "第二个执行任务", kind: .running,
                                         startedAt: Date(), taskID: "animation-extra")
     view.applyTaskProgress(result(items + [extraRunning]), events: [event])
     if !view.isTaskCelebrationActive { failures.append("celebration-interrupted") }
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-content-cleanup") }
+    settle(1.2)
+    if !view.isTaskCelebrationActive || !view.activeTaskBallClicks.isEmpty {
+        failures.append("ball-click-interferes-with-celebration")
+    }
+    settle(max(0, 9.7 - (CACurrentMediaTime() - celebrationStart)))
+    if !view.isTaskCelebrationActive { failures.append("celebration-ended-early") }
     settle(max(0, 10.1 - (CACurrentMediaTime() - celebrationStart)))
     if view.isTaskCelebrationActive { failures.append("celebration-deadline") }
 
+    clickBall(.running)
     view.isCollapsed = true
     if view.hoveredInteraction != nil || view.interactionAnimationCount != 0 {
         failures.append("interaction-cleanup")
     }
-    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 })
+        || view.taskBallMotionLayers.contains(where: { !($0.animationKeys() ?? []).isEmpty }) {
         failures.append("collapse-cleanup")
+    }
+    if !view.activeTaskBallClicks.isEmpty { failures.append("ball-click-collapse-cleanup") }
+    if accessibleBalls.contains(where: { $0.accessibilityPerformPress() }) {
+        failures.append("ball-click-collapsed-accessibility")
     }
     view.isCollapsed = false
     settle(0.1)
     if view.isTaskCelebrationActive { failures.append("historical-celebration-replay") }
     view.applyTaskProgress(result([]))
-    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 })
+        || view.taskBallMotionLayers.contains(where: { !($0.animationKeys() ?? []).isEmpty }) {
         failures.append("task-removal-cleanup")
     }
     view.applyTaskProgress(result(items))
     view.setTaskAnimationsEnabled(false)
     window.orderOut(nil)
     settle(0.15)
-    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 }) {
+    if view.taskBallAnimationCounts.values.contains(where: { $0 != 0 })
+        || view.taskBallMotionLayers.contains(where: { !($0.animationKeys() ?? []).isEmpty }) {
         failures.append("hidden-window-cleanup")
     }
     window.close()
@@ -3286,7 +3735,7 @@ func runTaskBallAnimationSelfTest() -> Never {
         fputs("task-ball-animation-self-test: failed: \(failures.joined(separator: ", "))\n", stderr)
         exit(1)
     }
-    print("task-ball-animation-self-test: passed; concurrent=5/5; presentation=5/5; particles=4/4; interaction=pass; celebration=10s; cleanup=pass")
+    print("task-ball-animation-self-test: passed; concurrent=5/5; presentation=5/5; particles=4/4; interaction=pass; ball-click=5/5; click-replay=bounded; click-deadline=1.1s; celebration=10s; cleanup=pass")
     exit(0)
 }
 
@@ -4192,7 +4641,9 @@ func renderPreviewOnce(
     taskMode: PreviewTaskMode,
     reduceMotion: Bool = false,
     hoverInteraction: Bool = false,
-    scrollOffset: CGFloat = 0
+    scrollOffset: CGFloat = 0,
+    clickedBall: TaskProgressKind? = nil,
+    clickTime: Double = 0.38
 ) -> Never {
     // 离屏创建 NSView 并缓存到位图，不需要真正显示窗口即可生成 UI 预览 PNG。
     let previewTaskItems: [TaskProgressItem]
@@ -4304,6 +4755,7 @@ func renderPreviewOnce(
             showsStockPrices: true,
             stockRowCount: previewStockConfigurations.count
         )
+    let scale: CGFloat = 2
     let view = QuotaPanelView(frame: NSRect(origin: .zero, size: previewSize),
                              marketPricesEnabled: true, stockPricesEnabled: true)
     view.pointerSide = .bottom
@@ -4353,7 +4805,10 @@ func renderPreviewOnce(
         view.scrollTaskList(by: -(taskMode == .multipleScrolled ? taskProgressRowHeight * 2 : scrollOffset),
                             at: CGPoint(x: firstRow.midX, y: firstRow.midY))
     }
-    view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion)
+    view.prepareTaskEffectPreviewFrame(reduceMotion: reduceMotion, contentsScale: scale)
+    if let clickedBall {
+        view.prepareTaskBallClickPreview(for: clickedBall, reduceMotion: reduceMotion, time: clickTime)
+    }
     if hoverInteraction {
         let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
                           width: previewSize.width - panelHorizontalCanvasInset * 2,
@@ -4365,7 +4820,6 @@ func renderPreviewOnce(
         view.updateInteractionHover(at: point, animated: false)
     }
 
-    let scale: CGFloat = 2
     guard let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: Int(previewSize.width * scale),

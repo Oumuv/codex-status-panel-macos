@@ -455,6 +455,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let target = item.target else { return }
             self?.taskWindowNavigator.open(target)
         }
+        taskWindowNavigator.onOrcaNavigation = { result in
+            guard !["focused", "requested", "cancelled"].contains(result.outcome) else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "无法定位 Orca 会话"
+            alert.informativeText = result.message
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
         quotaView.onWindowDragCompleted = { [weak self] in
             self?.saveStandalonePanelOrigin()
         }
