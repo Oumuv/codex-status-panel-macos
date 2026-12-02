@@ -132,7 +132,7 @@ async function navigate(rawRequest, call, {
 }
 
 async function main(state) {
-    requireCondition(process.env.CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT === '1', 'experimentDisabled');
+    requireCondition((process.env.CODEX_PANEL_ORCA_NAVIGATION_EXPERIMENT ?? '1') === '1', 'experimentDisabled');
     let input = '';
     for await (const chunk of process.stdin) {
         input += chunk;
