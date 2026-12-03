@@ -13,17 +13,15 @@ enum TaskTerminalKind: Equatable {
 
 final class TaskWindowNavigator {
     private let orcaNavigator = OrcaTaskNavigator()
-    private var interaction = 0
     var onOrcaNavigation: ((OrcaNavigationResult) -> Void)?
     private struct CommandResult {
         let status: Int32
         let output: String
     }
 
-    func open(_ target: TaskProgressTarget, focus: Bool = true, allowHistoryRead: Bool = false, deadlineUptime: TimeInterval? = nil) {
-        interaction += 1
+    func open(_ target: TaskProgressTarget, allowHistoryRead: Bool = false) {
         if Self.usesOrcaChatNavigation(for: target) {
-            openOrca(target, focus: focus, allowHistoryRead: allowHistoryRead, deadlineUptime: deadlineUptime)
+            openOrca(target, allowHistoryRead: allowHistoryRead)
             return
         }
         orcaNavigator.invalidate()
@@ -44,30 +42,9 @@ final class TaskWindowNavigator {
         target.client == .orca
     }
 
-    func invalidateOrcaNavigation() {
-        interaction += 1
-        orcaNavigator.invalidate()
-    }
-
-    func cancelOrcaNavigation(completion: @escaping (OrcaNavigationResult) -> Void) {
-        interaction += 1
-        orcaNavigator.cancelAndWait(completion: completion)
-    }
-
-    func takeOverOrcaManually(deadlineUptime: TimeInterval? = nil, completion: @escaping (OrcaNavigationResult) -> Void) {
-        interaction += 1
-        let expected = interaction
-        orcaNavigator.takeOverManually(deadlineUptime: deadlineUptime) { [weak self] result in
-            guard let self, self.interaction == expected else { return }
-            completion(result)
-        }
-    }
-
-    private func openOrca(_ target: TaskProgressTarget, focus: Bool, allowHistoryRead: Bool, deadlineUptime: TimeInterval?) {
-        orcaNavigator.open(target, focus: focus, allowHistoryRead: allowHistoryRead, deadlineUptime: deadlineUptime) { [weak self] result in
-            if let data = try? JSONEncoder().encode(result.diagnostic), let text = String(data: data, encoding: .utf8) {
-                fputs("task-navigation: \(text)\n", stderr)
-            }
+    private func openOrca(_ target: TaskProgressTarget, allowHistoryRead: Bool) {
+        orcaNavigator.open(target, allowHistoryRead: allowHistoryRead) { [weak self] result in
+            fputs("task-navigation: orca=\(result.outcome)\n", stderr)
             self?.onOrcaNavigation?(result)
         }
     }

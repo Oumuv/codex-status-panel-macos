@@ -17,7 +17,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let stockQuoteCache = StockQuoteCache()
     private let locator = PetWindowLocator()
     private let taskWindowNavigator = TaskWindowNavigator()
-    private var lastOrcaNavigationResult: OrcaNavigationResult?
     private let healthWriter = RuntimeHealthWriter()
     private let quotaView = QuotaPanelView(frame: NSRect(origin: .zero, size: expandedPanelSize))
     private var currentExpandedPanelSize = expandedPanelSize
@@ -454,45 +453,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         quotaView.onOpenTask = { [weak self] item in
             guard let target = item.target else { return }
-            if TaskWindowNavigator.usesOrcaChatNavigation(for: target) {
-                self?.offerOrcaNavigation(item)
-                return
-            }
             self?.taskWindowNavigator.open(target)
         }
-        taskWindowNavigator.onOrcaNavigation = { [weak self] result in
-            guard result.outcome != "cancelled" else { return }
-            // Background completion only updates state. Present it on the next explicit row interaction.
-            self?.lastOrcaNavigationResult = result
+        taskWindowNavigator.onOrcaNavigation = { result in
+            guard !["focused", "requested", "cancelled"].contains(result.outcome) else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "无法定位 Orca 会话"
+            alert.informativeText = result.message
+            alert.addButton(withTitle: "好")
+            alert.runModal()
         }
         quotaView.onWindowDragCompleted = { [weak self] in
             self?.saveStandalonePanelOrigin()
-        }
-    }
-
-    private func offerOrcaNavigation(_ item: TaskProgressItem) {
-        taskWindowNavigator.invalidateOrcaNavigation() // Also invalidates when the user subsequently cancels.
-        guard let target = item.target else { return }
-        let hint = "目标：\(item.title)\n工作区：\(target.workingDirectory ?? "请在 Orca 内核对")"
-        // Reuse only information already on this task row; do not fetch conversation bodies for this prompt.
-        let previous = lastOrcaNavigationResult.map { "上次操作：\($0.message)\n\n" } ?? ""
-        lastOrcaNavigationResult = nil
-        let alert = OrcaNavigationPrompts.selection(hint: previous + hint)
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: takeOverOrcaManually()
-        case .alertSecondButtonReturn:
-            taskWindowNavigator.open(target)
-        default: break
-        }
-    }
-
-    private func takeOverOrcaManually() {
-        taskWindowNavigator.takeOverOrcaManually { [weak self] result in
-            // Present failure instructions on the next explicit interaction, never in a late modal.
-            if result.outcome == "manualUnavailable" {
-                self?.lastOrcaNavigationResult = result
-                fputs("task-navigation: manualUnavailable\n", stderr)
-            }
         }
     }
 
