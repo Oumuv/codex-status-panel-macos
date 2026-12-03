@@ -175,6 +175,15 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
         fputs("用法：CodexStatusPanel --render-preview <output.png> [--collapsed] [--preview-usage <mode>] [--preview-task <mode>]\n", stderr)
         exit(1)
     }
+    if let flag = CommandLine.arguments.firstIndex(of: "--preview-orca-navigation") {
+        guard CommandLine.arguments.indices.contains(flag + 1),
+              ["selection", "pending", "saving", "responded"].contains(CommandLine.arguments[flag + 1]) else {
+            fputs("用法：--preview-orca-navigation <selection|pending|saving|responded>\n", stderr)
+            exit(1)
+        }
+        renderOrcaNavigationPreview(to: CommandLine.arguments[previewFlag + 1],
+                                    mode: CommandLine.arguments[flag + 1])
+    }
     let usageMode: PreviewUsageMode
     if let modeFlag = CommandLine.arguments.firstIndex(
         of: "--preview-usage"
