@@ -39,21 +39,41 @@ func runOrcaNavigationSelfTest() -> Never {
     let terminal = TaskProgressTarget(threadID: first.threadID, client: .cli,
                                      workingDirectory: "/fixture", rolloutPath: "", orcaSessionID: first.orcaSessionID)
     check("terminal-session-hint-does-not-reroute", !TaskWindowNavigator.usesOrcaChatNavigation(for: terminal))
-    let gate = OrcaNavigationGate()
-    check("first-focus-admitted", gate.begin())
-    gate.finish(OrcaNavigationResult(outcome: "timedOut", runtimeID: "old", appPID: 42,
-                                    requestSent: true, mutationUncertain: true))
-    check("timeout-blocks-next-focus", !gate.begin())
-    gate.finish(OrcaNavigationResult(outcome: "requested", runtimeID: "new", appPID: 43,
-                                    requestSent: true, mutationUncertain: false))
-    check("late-response-and-new-identity-do-not-unblock", !gate.begin())
-    let unsent = OrcaNavigationGate()
-    check("unsent-focus-admitted", unsent.begin())
-    unsent.finish(OrcaNavigationResult(outcome: "unavailable", requestSent: false, mutationUncertain: false))
-    check("unsent-focus-can-retry", unsent.begin())
+    let stateDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("orca-state-self-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: stateDirectory); try? FileManager.default.removeItem(atPath: stateDirectory.path + ".anchor") }
+    do {
+        let lease = try OrcaNavigationLease(directory: stateDirectory)
+        check("empty-record-admitted", try lease.prepare())
+        try lease.markUnknown()
+        check("unknown-blocks-retry", try !lease.prepare())
+        let unknown = lease.reconcile(OrcaNavigationResult(outcome: "timedOut"))
+        check("unknown-survives-helper-failure", unknown.requestSent == true && unknown.mutationUncertain == true)
+        try lease.markResponded()
+        try lease.markResponded()
+        check("repeated-terminal-is-idempotent", try lease.prepare())
+        let click = ProcessInfo.processInfo.systemUptime
+        let token = UUID().uuidString
+        let accepted = try lease.revokeBeforeManual(clickUptime: click, token: token)
+        check("manual-token-replay-is-idempotent", try lease.revokeBeforeManual(clickUptime: click, token: token) == accepted)
+        do { _ = try lease.revokeBeforeManual(clickUptime: click - 0.001); check("old-manual-superseded", false) }
+        catch OrcaNavigationLease.Failure.superseded { check("old-manual-superseded", true) }
+        let responded = lease.reconcile(OrcaNavigationResult(outcome: "invalidResponse"))
+        check("response-not-ui-selection", responded.outcome == "responded" && responded.verification == "host-rpc-response;ui-unconfirmed")
+        check("reliable-response-retired-under-lock", try lease.prepare())
+        try lease.markUnknown()
+        let owner = OrcaNavigationOwner()
+        try owner.receiveTerminal("responded", lease: lease)
+        check("terminal-receipt-awaits-commit", owner.hasPendingTerminal && owner.pendingResult?.outcome == "terminalPending")
+        try owner.commitTerminal()
+        check("terminal-receipt-committed", !owner.hasPendingTerminal && owner.reconcileTerminal(OrcaNavigationResult(outcome: "invalidResponse")).outcome == "responded")
+    } catch { check("persistent-state-fixture", false) }
+    var manualActivations = 0
+    check("manual-explicit-only", OrcaTaskNavigator.manualTakeover(stateDirectory: stateDirectory.appendingPathComponent("manual"), candidates: { [{ manualActivations += 1; return true }] }).outcome == "manualActivated"
+        && manualActivations == 1)
     check("experiment-default-on", OrcaNavigationExperiment.isEnabled(environment: [:]))
     check("experiment-explicit-one", OrcaNavigationExperiment.isEnabled(environment: [OrcaNavigationExperiment.environmentKey: "1"]))
     check("experiment-disabled-when-zero", !OrcaNavigationExperiment.isEnabled(environment: [OrcaNavigationExperiment.environmentKey: "0"]))
+    try? FileManager.default.removeItem(at: stateDirectory)
     guard failures.isEmpty else {
         fputs("orca-navigation-self-test: failed \(failures.joined(separator: ","))\n", stderr)
         exit(1)
@@ -81,7 +101,9 @@ func runOrcaNavigationDiagnostic(target: TaskProgressTarget, mode: String, allow
     let navigator = TaskWindowNavigator()
     var finished: OrcaNavigationResult?
     var clicks = 0
-    navigator.onOrcaNavigation = { finished = $0 }
+    navigator.onOrcaNavigation = { if finished == nil { finished = $0 } }
+    let deadline = ProcessInfo.processInfo.systemUptime + (mode == "--verify-orca-task-click" ? 90 : 21)
+    var selectionAlert: NSAlert?
     var window: NSWindow?
     if mode == "--verify-orca-task-click" {
         application.setActivationPolicy(.regular)
@@ -99,42 +121,70 @@ func runOrcaNavigationDiagnostic(target: TaskProgressTarget, mode: String, allow
         let item = TaskProgressItem(title: "Orca navigation verification", kind: .running, target: target)
         view.applyTaskProgress(TaskProgressReadResult(allItems: [item], snapshot: .displaying([item])))
         view.onOpenTask = { item in
-            guard let target = item.target else { return }
+            guard let target = item.target, finished == nil, selectionAlert == nil else { return }
+            guard OrcaNavigationDiagnosticPolicy.mayStart(deadline: deadline) else {
+                finished = OrcaNavigationResult(outcome: "timedOut", requestSent: false, mutationUncertain: false); return
+            }
             clicks += 1
-            navigator.open(target, allowHistoryRead: allowHistoryRead)
+            navigator.invalidateOrcaNavigation()
+            let hint = "目标：\(item.title)\n工作区：\(target.workingDirectory ?? "请在 Orca 内核对")"
+            let alert = OrcaNavigationPrompts.selection(hint: hint)
+            selectionAlert = alert
+            alert.beginSheetModal(for: panel) { response in
+                selectionAlert = nil
+                guard finished == nil else { return }
+                guard OrcaNavigationDiagnosticPolicy.mayStart(deadline: deadline) else {
+                    finished = OrcaNavigationResult(outcome: "timedOut", requestSent: false, mutationUncertain: false); return
+                }
+                switch response {
+                case .alertFirstButtonReturn:
+                    navigator.takeOverOrcaManually(deadlineUptime: deadline) { if finished == nil { finished = $0 } }
+                case .alertSecondButtonReturn:
+                    navigator.open(target, allowHistoryRead: allowHistoryRead, deadlineUptime: deadline)
+                default: finished = OrcaNavigationResult(outcome: "cancelled", requestSent: false, mutationUncertain: false)
+                }
+            }
         }
         panel.contentView = view
         panel.center()
         panel.orderFrontRegardless()
         panel.displayIfNeeded()
         window = panel
-        let body = CGRect(x: panelHorizontalCanvasInset, y: panelVerticalCanvasInset,
-                          width: size.width - panelHorizontalCanvasInset * 2,
-                          height: size.height - panelVerticalCanvasInset * 2 - panelPointerLength + 1)
-        let row = taskProgressRowRect(index: 0, in: body)
-        let screenPoint = panel.convertPoint(toScreen: view.convert(CGPoint(x: row.midX, y: row.midY), to: nil))
-        print("verification-window: pid=\(ProcessInfo.processInfo.processIdentifier); id=\(panel.windowNumber); click-screen=\(screenPoint.x),\(screenPoint.y); timeout=90s")
+        print("verification-window: ready; timeout=90s")
         fflush(stdout)
     } else if mode == "--navigate-orca-task" {
-        navigator.open(target, allowHistoryRead: allowHistoryRead)
+        navigator.open(target, allowHistoryRead: allowHistoryRead, deadlineUptime: deadline)
     } else {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = OrcaTaskNavigator.perform(target, focus: false, allowHistoryRead: allowHistoryRead)
-            DispatchQueue.main.async { finished = result }
-        }
+        navigator.open(target, focus: false, allowHistoryRead: allowHistoryRead, deadlineUptime: deadline)
     }
-    let deadline = Date().addingTimeInterval(window == nil ? 25 : 90)
-    while finished == nil && Date() < deadline {
+    while finished == nil && ProcessInfo.processInfo.systemUptime < deadline {
         if let event = application.nextEvent(matching: .any, until: Date().addingTimeInterval(0.05), inMode: .default, dequeue: true) {
             application.sendEvent(event)
         }
         application.updateWindows()
+        if let window, !window.isVisible, finished == nil {
+            finished = OrcaNavigationResult(outcome: "cancelled", requestSent: false, mutationUncertain: false)
+        }
     }
+    let requested = finished ?? OrcaNavigationResult(outcome: "timedOut", requestSent: false, mutationUncertain: false)
+    if let alert = selectionAlert { alert.window.sheetParent?.endSheet(alert.window, returnCode: .abort); alert.window.orderOut(nil) }
+    selectionAlert = nil
     window?.orderOut(nil)
-    let result = finished ?? OrcaNavigationResult(outcome: "timedOut")
-    if let data = try? JSONEncoder().encode(result), let text = String(data: data, encoding: .utf8) { print(text) }
+    // Every terminal path, including explicit cancel and successful manual choice, reaps our own work before exit.
+    var cleanedUp = false
+    navigator.cancelOrcaNavigation {
+        finished = OrcaNavigationDiagnosticPolicy.afterCleanup(requested: requested, observed: $0)
+        cleanedUp = true
+    }
+    while !cleanedUp { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+    let result = finished!
+    if let data = try? JSONEncoder().encode(result.diagnostic), let text = String(data: data, encoding: .utf8) { print(text) }
+    fputs("\(result.message)\n", stderr)
+    if result.outcome == "terminalPending" {
+        fputs("诊断即将结束；退出后不会继续保存内存终态，持久记录仍按未知保护。\n", stderr)
+    }
     if window != nil { print("title-click-count: \(clicks)") }
-    exit(["resolved", "requested"].contains(result.outcome) ? 0 : 1)
+    exit(OrcaNavigationDiagnosticPolicy.exitCode(result.outcome))
 }
 import QuartzCore
 
@@ -4631,6 +4681,42 @@ private func previewQuotaPresentation(
             showsInlineUsageMetrics: true,
             isDepleted: false
         )
+    }
+}
+
+func renderOrcaNavigationPreview(to outputPath: String, mode: String) -> Never {
+    // Layout the actual prompt offscreen with synthetic row text. Never runModal or discover a running app.
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    let hint = "目标：合成测试聊天\n工作区：/fixture/workspace"
+    let outcome = mode == "saving" ? "terminalPending" : (mode == "pending" ? "mutationPending" : "responded")
+    let alert = mode == "selection" ? OrcaNavigationPrompts.selection(hint: hint)
+        : OrcaNavigationPrompts.result(OrcaNavigationResult(outcome: outcome), hint: hint)
+    if let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "png") {
+        alert.icon = NSImage(contentsOf: icon)
+    }
+    alert.layout()
+    guard let view = alert.window.contentView,
+          let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    // NSAlert draws its background in the window, outside contentView. Composite it explicitly so
+    // black labels on transparent pixels remain visible in the standalone offscreen PNG.
+    guard let composite = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: bitmap.pixelsWide,
+        pixelsHigh: bitmap.pixelsHigh, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+        isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+        let context = NSGraphicsContext(bitmapImageRep: composite)?.cgContext,
+        let image = bitmap.cgImage else { exit(1) }
+    let rect = CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh)
+    context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+    context.fill(rect)
+    context.draw(image, in: rect)
+    guard let png = composite.representation(using: .png, properties: [:]) else { exit(1) }
+    do {
+        try png.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+        print(outputPath)
+        exit(0)
+    } catch {
+        fputs("orca-navigation-preview: writeFailed\n", stderr)
+        exit(1)
     }
 }
 
