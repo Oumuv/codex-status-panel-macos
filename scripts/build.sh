@@ -39,5 +39,5 @@ done
   "$TMP_DIR/CodexStatusPanel-x86_64" \
   -output "$MACOS/CodexStatusPanel"
 
-/usr/bin/codesign --force --deep --sign - "$APP"
+/usr/bin/codesign --force --deep --sign "${CODEX_STATUS_PANEL_SIGNING_IDENTITY:--}" "$APP"
 echo "$APP"
