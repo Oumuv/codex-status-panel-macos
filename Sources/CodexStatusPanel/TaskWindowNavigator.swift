@@ -12,19 +12,16 @@ enum TaskTerminalKind: Equatable {
 }
 
 final class TaskWindowNavigator {
-    private let orcaNavigator = OrcaTaskNavigator()
-    var onOrcaNavigation: ((OrcaNavigationResult) -> Void)?
     private struct CommandResult {
         let status: Int32
         let output: String
     }
 
     func open(_ target: TaskProgressTarget, allowHistoryRead: Bool = false) {
-        if Self.usesOrcaChatNavigation(for: target) {
-            openOrca(target, allowHistoryRead: allowHistoryRead)
+        if target.client == .orca {
+            OrcaExactNavigationFeedback.openTask(threadID: target.threadID)
             return
         }
-        orcaNavigator.invalidate()
         if target.client == .app {
             openInCodexApp(target)
             return
@@ -35,17 +32,6 @@ final class TaskWindowNavigator {
             } else {
                 self?.openCodexTask(target)
             }
-        }
-    }
-
-    static func usesOrcaChatNavigation(for target: TaskProgressTarget) -> Bool {
-        target.client == .orca
-    }
-
-    private func openOrca(_ target: TaskProgressTarget, allowHistoryRead: Bool) {
-        orcaNavigator.open(target, allowHistoryRead: allowHistoryRead) { [weak self] result in
-            fputs("task-navigation: orca=\(result.outcome)\n", stderr)
-            self?.onOrcaNavigation?(result)
         }
     }
 
@@ -365,11 +351,13 @@ final class TaskWindowNavigator {
         executable: String,
         arguments: [String]
     ) -> CommandResult {
-        let result = NavigationCommand.run(executable: URL(fileURLWithPath: executable), arguments: arguments, timeout: 3)
-        return CommandResult(
-            status: result.failure == nil ? result.status : -1,
-            output: String(data: result.output, encoding: .utf8) ?? ""
-        )
+        let result = BoundedNavigationCommandRunner.run(NavigationCommandInvocation(
+            executable: URL(fileURLWithPath: executable), arguments: arguments, timeout: 3
+        ))
+        let failed = result.launchFailed || result.timedOut || result.outputLimitExceeded || result.captureFailed
+        let output = result.exitCode == 0 || result.stderr.isEmpty ? result.stdout : result.stderr
+        return CommandResult(status: failed ? -1 : result.exitCode,
+                             output: String(data: output, encoding: .utf8) ?? "")
     }
 
     private static let terminalScript = """

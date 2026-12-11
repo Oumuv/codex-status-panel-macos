@@ -2,6 +2,15 @@
 emulate -L zsh
 setopt ERR_EXIT PIPE_FAIL NO_UNSET
 
+PRESERVE_PI=false
+if (( $# > 0 )); then
+  if (( $# != 1 )) || [[ "$1" != --preserve-pi ]]; then
+    print -u2 '用法：卸载Codex状态面板.command [--preserve-pi]'
+    exit 2
+  fi
+  PRESERVE_PI=true
+fi
+
 APP_DEST="$HOME/Applications/Codex 状态面板.app"
 LABEL="io.github.mayday-materials.codex-status-panel"
 PLIST_DEST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -20,11 +29,14 @@ DOMAIN="gui/$(id -u)"
 /bin/rm -f "$PLIST_DEST"
 /bin/rm -rf "$APP_DEST"
 /bin/rm -f "$HEALTH_PATH"
-/bin/rm -f "$PI_EXTENSION_PATH"
-/bin/rm -rf "$PI_STATE_DIR"
-/bin/rmdir "${PI_EXTENSION_PATH:h}" 2>/dev/null || true
-
-echo "Codex 状态面板与 Pi CLI 状态桥接已卸载。"
+if [[ "$PRESERVE_PI" == true ]]; then
+  echo "Codex 状态面板已卸载，保留 Pi CLI 状态桥接和运行状态。"
+else
+  /bin/rm -f "$PI_EXTENSION_PATH"
+  /bin/rm -rf "$PI_STATE_DIR"
+  /bin/rmdir "${PI_EXTENSION_PATH:h}" 2>/dev/null || true
+  echo "Codex 状态面板与 Pi CLI 状态桥接已卸载。"
+fi
 echo "保留的用户配置：$CONFIG_PATH"
 if [[ -t 0 ]]; then
   echo ""
