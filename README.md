@@ -2,7 +2,7 @@
 
 面向 macOS 的菜单栏浮动面板，用于集中查看 Codex 额度、Codex/Pi CLI 任务状态和可选行情。面板可以跟随 Codex 桌面端窗口；没有可跟随窗口时会独立显示，并允许拖动和记忆位置。
 
-当前版本：`1.3.7`（build `16`）。支持 Apple Silicon 与 Intel Mac。
+当前版本：`1.3.8`（build `17`）。支持 Apple Silicon 与 Intel Mac。
 
 ## 主要功能
 
@@ -358,11 +358,13 @@ idle
 
 ## 构建 release
 
+使用项目 [打包 Skill](.agents/skills/codex-status-panel-macos-package/SKILL.md) 生成并校验安装包。签名身份和材料目录见 [签名说明](.agents/skills/codex-status-panel-macos-package/references/signing.md)。
+
 ```bash
-./scripts/build-release.sh
+./.agents/skills/codex-status-panel-macos-package/scripts/package.zsh .
 ```
 
-输出：
+脚本打印隔离构建目录中的 ZIP 路径。已有调用可继续用 `./scripts/build-release.sh`，产物路径如下。
 
 ```text
 dist/Codex-Status-Panel-macOS-Universal-v<版本>.zip

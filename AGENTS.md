@@ -16,7 +16,7 @@
 ./scripts/privacy-audit.sh
 ```
 
-`build.sh` 使用 Swift 5 分别编译 `arm64` 与 `x86_64`，生成通用 App。功能修改后运行集成测试；定位逻辑变更时补跑 placement 自测；发布前必须运行隐私审计。仅在准备发布包时执行 `./scripts/build-release.sh`。仅更新版本号时，Codex 不执行构建或回归测试，只做版本一致性和配置格式的静态检查；由用户重新安装后人工验证。
+`build.sh` 调用项目打包 Skill 构建 `arm64` 与 `x86_64` 通用 App。准备 ZIP 时使用 `.agents/skills/codex-status-panel-macos-package/scripts/package.zsh`。`build-release.sh` 保留兼容入口。功能修改后运行集成测试；定位逻辑变更时补跑 placement 自测；发布前必须运行隐私审计。仅更新版本号时，Codex 不执行构建或回归测试，只做版本一致性和配置格式的静态检查；由用户重新安装后人工验证。
 
 ## 编码风格与命名约定
 

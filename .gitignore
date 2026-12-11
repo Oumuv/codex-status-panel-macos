@@ -14,4 +14,11 @@ __MACOSX/
 dist/
 **/dist/
 .*/
+.*
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/codex-status-panel-macos-package/
+/.agents/skills/codex-status-panel-macos-package/signing/local/
 AGENTS.md
