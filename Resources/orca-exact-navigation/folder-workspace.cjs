@@ -4,12 +4,12 @@ const { selectFolderSidebar } = require('./folder-sidebar.cjs');
 const pluginKey = 'local.codex-panel-folder-open-probe';
 const handler = 'folder.open';
 const sidebarAbsent = new Set(['folder_sidebar_row_not_visible', 'folder_sidebar_list_not_found']);
-const pluginAbsent = new Set(['plugin_not_found', 'plugin_system_disabled']);
+const pluginAbsent = new Set(['method_not_found', 'plugin_not_found', 'plugin_system_disabled']);
 
 function fail(code) { throw Object.assign(new Error(code), { code }); }
 
 async function selectFolderWorkspace(tab, window, options) {
-    const { client, remaining, signal, orcaVersion, onMutation,
+    const { client, remaining, signal, onMutation,
         selectSidebar = selectFolderSidebar } = options;
     try {
         return selectSidebar(tab, window, options);
@@ -17,7 +17,7 @@ async function selectFolderWorkspace(tab, window, options) {
         if (!sidebarAbsent.has(error.code)) throw error;
         // These AX outcomes are returned before a press. Never retry a press
         // whose delivery or result could not be confirmed.
-        if (orcaVersion !== '1.4.301' || tab.runtimeID !== window.runtimeID
+        if (tab.runtimeID !== window.runtimeID
             || typeof tab.worktreeID !== 'string' || !/^folder:[A-Za-z0-9_-]{1,128}$/.test(tab.worktreeID)) {
             throw error;
         }

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { selectFolderSidebar } = require('../../../Resources/orca-exact-navigation/folder-sidebar.cjs');
 const tab = { worktreeID: 'folder:synthetic', runtimeID: 'synth-runtime' };
 const window = { windowID: 7, pid: 123, runtimeID: tab.runtimeID };
-const defaults = { orcaVersion: '1.4.301', remaining: () => 500, executable: '/synthetic/panel' };
+const defaults = { remaining: () => 500, executable: '/synthetic/panel' };
 
 test('sidebar selection requires an exact local workspace and matching native receipt', () => {
     let calls = 0, mutations = 0;
@@ -23,10 +23,8 @@ test('sidebar selection requires an exact local workspace and matching native re
     assert.equal(mutations, 1);
 });
 
-test('an unsupported version or unpinned window prevents native sidebar selection', () => {
+test('an unpinned window or invalid workspace prevents native sidebar selection', () => {
     const options = { ...defaults, run: () => assert.fail('unexpected subprocess') };
-    assert.throws(() => selectFolderSidebar(tab, window, { ...options, orcaVersion: '1.4.292' }),
-        { code: 'folder_sidebar_unsupported_version' });
     assert.throws(() => selectFolderSidebar(tab, { ...window, runtimeID: 'wrong' }, options),
         { code: 'folder_sidebar_invalid_request' });
     assert.throws(() => selectFolderSidebar({ ...tab, worktreeID: 'folder:synthetic\n' }, window, options),

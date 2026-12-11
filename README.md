@@ -260,7 +260,9 @@ PI_CODING_AGENT_DIR="$HOME/path/to/pi-agent" \
 
 Codex App 任务通过 `codex://` 链接打开；CLI 任务需要进程仍在运行并拥有 TTY。首次控制 Terminal 或 iTerm2 时，macOS 可能要求授予 Automation 权限。非交互 print/RPC 进程没有可聚焦终端时，面板只记录诊断日志。
 
-Orca 聊天定位支持 Orca 1.4.292 和 1.4.301，需要本机已有 Node.js，并在 macOS「隐私与安全性 → 辅助功能」中开启「Codex 状态面板」。点击会按任务身份定位聊天。若需要处理目标文件夹未在侧栏显示的情况，Orca 1.4.301 可在「Settings → Plugins → Development folders」添加并授权 ZIP 内的 `OrcaFolderOpenPlugin` 目录。请把插件目录保留在固定位置。定位失败时，面板会显示简短提示。
+Orca 聊天定位需要本机已有 Node.js，并在 macOS「隐私与安全性 → 辅助功能」中开启「Codex 状态面板」。面板根据本机 Orca 的接口回执核对任务、工作区和标签身份。Orca 更新后，只要定位接口及身份数据仍兼容，面板即可继续使用。接口或身份数据发生不兼容变化时，面板会停止定位并提示具体原因。
+
+若目标文件夹未在侧栏显示，可在支持该插件的 Orca 中通过「Settings → Plugins → Development folders」添加并授权 ZIP 内的 `OrcaFolderOpenPlugin` 目录。请把插件目录保留在固定位置。
 
 ### 配置没有生效
 

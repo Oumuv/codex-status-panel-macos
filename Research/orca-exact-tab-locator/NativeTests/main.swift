@@ -94,7 +94,7 @@ check("manual navigation CLI switches are no longer dispatched") {
 }
 func report() -> [String: Any] {
     ["status": "exact_tab_active_app_frontmost_display_unverified",
-     "interfaceSupport": "internal_version_bound", "orcaVersion": "1.4.292",
+     "receiptVersion": 1,
      "identity": ["sessionID": sid, "hostID": "local", "worktreeID": "synthetic-worktree",
                   "paneKey": "structured-agent-session-\(sid):44444444-4444-4444-8444-444444444444"],
      "tab": ["sessionID": sid, "worktreeID": "synthetic-worktree", "tabID": "opaque-tab",
@@ -117,17 +117,12 @@ func taskReport() -> [String: Any] {
         "headLinkID": "synthetic-head", "claimStatus": "released"]
     return value
 }
-check("updated Orca receipts remain version bound and preserve exact task evidence") {
-    for version in ["1.4.292", "1.4.301", "1.4.302", "1.4.301\nother"] {
+check("the bundled helper receipt schema is independent of the Orca release") {
+    for version in ["1.4.292", "1.4.301", "1.4.304", "2.0.0-beta.1"] {
         var response = taskReport()
         response["orcaVersion"] = version
         let client = OrcaExactNavigationClient(node: node, helper: helper) { _ in output(response) }
-        let result = client.navigateTask(threadID: other)
-        if ["1.4.292", "1.4.301"].contains(version) {
-            guard result == expected else { return false }
-        } else {
-            guard result == .failed(code: "invalid_helper_evidence", mayHaveSent: true) else { return false }
-        }
+        guard client.navigateTask(threadID: other) == expected else { return false }
     }
     return true
 }
@@ -200,7 +195,7 @@ check("complete UUID is required before any subprocess") {
         if case .failed(_, false, _) = client.navigateTask(threadID: $0) { return true }; return false
     }
 }
-for (field, value) in [("status", "success"), ("orcaVersion", "future"), ("displayedSessionVerified", true),
+for (field, value) in [("status", "success"), ("receiptVersion", 2), ("displayedSessionVerified", true),
                        ("foregroundVerified", true), ("appFrontmost", false),
                        ("userVisualConfirmationRequired", false),
                        ("attemptedStages", ["tab_activation", "window_restore"])] as [(String, Any)] {
