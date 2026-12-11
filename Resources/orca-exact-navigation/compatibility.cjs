@@ -1,13 +1,21 @@
 'use strict';
 
-// Reviewed against the installed program and metadata-only runtime frames.
-// Do not silently admit a patch range: these APIs are internal, not a stable SDK.
-const REVIEWED_VERSIONS = Object.freeze(['1.4.292', '1.4.301']);
-function checkedVersion(output) {
-    const version = typeof output === 'string' ? output.trim() : '';
-    if (!REVIEWED_VERSIONS.includes(version)) {
-        throw Object.assign(new Error(), { code: 'unsupported_orca_version' });
+// The tab RPCs are internal. Validate the transport here and the reply shapes
+// at each operation so a change in the Orca release number alone is harmless.
+async function verifyRuntimePin(client, runtimeID, timeoutMs, signal) {
+    if (client?.isRemote !== false || typeof client.call !== 'function') {
+        throw Object.assign(new Error(), { code: 'orca_runtime_client_unavailable' });
     }
-    return version;
+    // Exercise the runtime pin with a read-only request before trusting it
+    // to keep later navigation requests on the same local Orca instance.
+    try {
+        await client.call('status.get', { probe: true }, {
+            preflightRuntimeId: runtimeID + '-capability-probe', timeoutMs, signal,
+        });
+    } catch (error) {
+        if (error.code === 'runtime_unavailable' && error.data?.requestSent === false) return;
+        throw error;
+    }
+    throw Object.assign(new Error(), { code: 'orca_runtime_pin_unavailable' });
 }
-module.exports = { checkedVersion };
+module.exports = { verifyRuntimePin };

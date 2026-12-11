@@ -7,10 +7,9 @@ const refusalCodes = new Set(['folder_sidebar_unavailable', 'folder_sidebar_row_
     'folder_sidebar_row_ambiguous', 'folder_sidebar_list_not_found', 'folder_sidebar_scan_incomplete',
     'folder_sidebar_press_unconfirmed', 'native_window_permission_required']);
 
-function selectFolderSidebar(tab, window, { remaining, orcaVersion, onMutation = () => {}, run = spawnSync,
+function selectFolderSidebar(tab, window, { remaining, onMutation = () => {}, run = spawnSync,
     executable = join(__dirname, '../../MacOS/CodexStatusPanel') }) {
     const fail = code => { throw Object.assign(new Error(code), { code }); };
-    if (orcaVersion !== '1.4.301') fail('folder_sidebar_unsupported_version');
     if (tab.runtimeID !== window.runtimeID || typeof tab.worktreeID !== 'string'
         || !/^folder:[A-Za-z0-9_-]{1,128}$/.test(tab.worktreeID)
         || !Number.isSafeInteger(window.pid) || window.pid <= 0 || window.pid > 2147483647

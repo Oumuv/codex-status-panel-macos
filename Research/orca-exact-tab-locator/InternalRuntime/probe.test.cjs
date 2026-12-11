@@ -5,20 +5,31 @@ const assert = require('node:assert/strict');
 const { parseArguments, failureReport } = require('../../../Resources/orca-exact-navigation/probe.cjs');
 const SID = '11111111-1111-4111-8111-111111111111';
 const base = ['navigate-task', '--thread', SID, '--authorize-exact-navigation'];
-const { checkedVersion } = require('../../../Resources/orca-exact-navigation/compatibility.cjs');
-const { resolveRuntimeStatus } = require('../../../Resources/orca-exact-navigation/identity.cjs');
+const { verifyRuntimePin } = require('../../../Resources/orca-exact-navigation/compatibility.cjs');
 
-test('reviewed CLI versions still require the running backend to match exactly', () => {
-    for (const version of ['1.4.292', '1.4.301']) {
-        assert.equal(checkedVersion(version + '\n'), version);
-        const status = { ok: true, _meta: { runtimeId: 'runtime-1' }, result: { app: { running: true },
-            runtime: { appVersion: version, reachable: true, state: 'ready', runtimeId: 'runtime-1' } } };
-        assert.equal(resolveRuntimeStatus(status, checkedVersion(version)), 'runtime-1');
-        status.result.runtime.appVersion = version === '1.4.301' ? '1.4.292' : '1.4.301';
-        assert.throws(() => resolveRuntimeStatus(status, checkedVersion(version)), { code: 'unsupported_runtime_version' });
-    }
-    for (const output of ['1.4.302', '1.4.300', '1.5.0', '1.4.301\nother', null]) {
-        assert.throws(() => checkedVersion(output), { code: 'unsupported_orca_version' });
+test('preflight uses only a read-only status request to verify the local client honors a pin', async () => {
+    const signal = new AbortController().signal;
+    let checked = false;
+    await verifyRuntimePin({ isRemote: false, async call(method, params, options) {
+        assert.equal(method, 'status.get');
+        assert.deepEqual(params, { probe: true });
+        assert.deepEqual(options, { preflightRuntimeId: 'runtime-1-capability-probe', timeoutMs: 200, signal });
+        checked = true;
+        throw Object.assign(new Error(), { code: 'runtime_unavailable', data: { requestSent: false } });
+    } }, 'runtime-1', 200, signal);
+    assert.equal(checked, true);
+});
+
+test('an unpinned, remote or unavailable transport cannot pass preflight', async () => {
+    await assert.rejects(verifyRuntimePin({ isRemote: false, call: async () => ({ ok: true }) }, 'runtime-1', 200),
+        { code: 'orca_runtime_pin_unavailable' });
+    await assert.rejects(verifyRuntimePin({ isRemote: true, call: assert.fail }, 'runtime-1', 200),
+        { code: 'orca_runtime_client_unavailable' });
+    await assert.rejects(verifyRuntimePin({ isRemote: false }, 'runtime-1', 200),
+        { code: 'orca_runtime_client_unavailable' });
+    for (const code of ['runtime_access_denied', 'runtime_unavailable']) {
+        const call = async () => { throw Object.assign(new Error(), { code }); };
+        await assert.rejects(verifyRuntimePin({ isRemote: false, call }, 'runtime-1', 200), { code });
     }
 });
 
@@ -58,4 +69,6 @@ test('only errors from the corresponding navigation phase identify a workspace o
         'selector_not_found');
     assert.equal(failureReport({ code: 'tab_not_found', navigationStage: 'tab_activation' }).code,
         'chat_tab_not_found');
+    assert.equal(failureReport({ code: 'method_not_found', navigationStage: 'tab_activation' }).code,
+        'orca_navigation_api_unavailable');
 });

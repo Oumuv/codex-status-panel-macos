@@ -143,8 +143,8 @@ private struct ProbeReport: Decodable {
         let runtimeID: String
     }
     let status: String
-    let interfaceSupport: String
-    let orcaVersion: String
+    // Version of the bundled helper's receipt, independent from Orca.
+    let receiptVersion: Int
     let identity: Identity
     let tab: Tab
     let window: Window
@@ -175,7 +175,7 @@ private struct ProbeReport: Decodable {
         let observed = (status == "exact_tab_active_app_frontmost_display_unverified" && appFrontmost)
             || (status == "exact_tab_selected_foreground_unconfirmed" && !appFrontmost)
         return observed
-            && interfaceSupport == "internal_version_bound" && ["1.4.292", "1.4.301"].contains(orcaVersion)
+            && receiptVersion == 1
             && identity.sessionID == sessionID && identity.hostID == "local"
             && !identity.worktreeID.isEmpty && tab.sessionID == sessionID
             && tab.worktreeID == identity.worktreeID && !tab.tabID.isEmpty && !tab.groupID.isEmpty

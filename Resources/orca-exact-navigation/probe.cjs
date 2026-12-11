@@ -1,6 +1,6 @@
 'use strict';
 
-// Version-bound research adapter. These are internal Orca methods, not a public SDK.
+// Verify the installed Orca transport and the evidence for each fixed operation.
 // Fixed identity and navigation operations; no arbitrary RPC or eval.
 const { spawnSync } = require('node:child_process');
 const { parseSessionID, resolveRuntimeStatus } = require('./identity.cjs');
@@ -12,19 +12,38 @@ const { createTaskIdentityReader } = require('./task-identity-reader.cjs');
 const { activateOrcaProcess } = require('./activation.cjs');
 const { readWindowRoles } = require('./window-metadata.cjs');
 const { selectFolderWorkspace } = require('./folder-workspace.cjs');
-const { checkedVersion } = require('./compatibility.cjs');
+const { verifyRuntimePin } = require('./compatibility.cjs');
 const CLI = '/Applications/Orca.app/Contents/Resources/bin/orca';
 const CLIENT = '/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/cli/runtime/client.js';
 
-function cliJSON(args, remaining) {
-    const result = spawnSync(CLI, [...args, '--environment', 'local', '--json'], {
+function readRuntimeStatus(remaining) {
+    const result = spawnSync(CLI, ['status', '--environment', 'local', '--json'], {
         encoding: 'utf8', timeout: remaining(), maxBuffer: 1024 * 1024,
         // No shell, app start, remote fallback or output logging.
     });
-    if (result.error || result.status !== 0) {
-        throw Object.assign(new Error('cli_read_failed'), { code: result.error?.code === 'ETIMEDOUT' ? 'deadline_exceeded' : 'cli_read_failed' });
+    if (result.error) {
+        const code = { ENOENT: 'orca_cli_unavailable', ETIMEDOUT: 'deadline_exceeded' }[result.error.code];
+        throw Object.assign(new Error(), { code: code ?? 'runtime_status_failed' });
     }
-    return JSON.parse(result.stdout);
+    let response;
+    try { response = JSON.parse(result.stdout); }
+    catch { throw Object.assign(new Error(), { code: 'runtime_status_failed' }); }
+    if (result.status !== 0) {
+        const code = response?.error?.code;
+        throw Object.assign(new Error(), { code: ['runtime_access_denied', 'runtime_unavailable',
+            'runtime_restarting'].includes(code) ? code : 'runtime_status_failed' });
+    }
+    return response;
+}
+
+function createLocalClient() {
+    try {
+        const { RuntimeClient } = require(CLIENT);
+        // Explicit local selection, regardless of the paired-host environment.
+        return new RuntimeClient(undefined, 5000, null, null, CLI, []);
+    } catch {
+        throw Object.assign(new Error(), { code: 'orca_runtime_client_unavailable' });
+    }
 }
 
 function parseArguments(args) {
@@ -74,15 +93,6 @@ async function main(args) {
         if (ms <= 0) throw Object.assign(new Error(), { code: 'deadline_exceeded' });
         return ms;
     };
-    const version = spawnSync(CLI, ['--version'], { encoding: 'utf8', timeout: remaining() });
-    if (version.status !== 0) {
-        throw Object.assign(new Error(), { code: 'unsupported_orca_version' });
-    }
-    const orcaVersion = checkedVersion(version.stdout);
-    const expectedRuntimeID = resolveRuntimeStatus(cliJSON(['status'], remaining), orcaVersion);
-    const { RuntimeClient } = require(CLIENT);
-    // Explicit local selection, regardless of the caller's paired-host environment.
-    const client = new RuntimeClient(undefined, 5000, null, null, CLI, []);
     const signal = AbortSignal.timeout(remaining());
     let mutationMayHaveBeenSent = false;
     const watchdog = setTimeout(() => {
@@ -93,6 +103,9 @@ async function main(args) {
     watchdog.unref();
     let output;
     try {
+        const expectedRuntimeID = resolveRuntimeStatus(readRuntimeStatus(remaining));
+        const client = createLocalClient();
+        await verifyRuntimePin(client, expectedRuntimeID, Math.min(2000, remaining()), signal);
         const onMutation = () => { mutationMayHaveBeenSent = true; };
         const runtime = createRuntimeAdapter({ client, runtimeID: expectedRuntimeID, remaining, signal, onMutation });
         const desktop = createDesktopAdapter({ client, runtimeID: expectedRuntimeID, remaining, signal,
@@ -102,7 +115,7 @@ async function main(args) {
         output = await navigateProviderTask({ threadID, authorized, runtimeID: expectedRuntimeID,
             ...desktop, runtime, readTaskIdentity: createTaskIdentityReader({ remaining }),
             selectFolderWorkspace: (tab, window) => selectFolderWorkspace(tab, window, {
-                client, signal, remaining, orcaVersion, onMutation,
+                client, signal, remaining, onMutation,
             }),
             waitForNextObservation: () => new Promise(resolve => setTimeout(resolve, Math.min(80, remaining()))),
             readFrontmost: async () => readOrcaFrontmost(args => {
@@ -114,12 +127,13 @@ async function main(args) {
             }),
         });
     } catch (error) {
+        error.navigationStage ??= 'preflight';
         error.mutationMayHaveBeenSent = mutationMayHaveBeenSent;
         throw error;
     } finally {
         clearTimeout(watchdog);
     }
-    console.log(JSON.stringify({ ...output, interfaceSupport: 'internal_version_bound', orcaVersion }, null, 2));
+    console.log(JSON.stringify({ ...output, receiptVersion: 1 }, null, 2));
 }
 
 function failureReport(error) {
@@ -130,6 +144,8 @@ function failureReport(error) {
         code = 'workspace_selector_not_found';
     } else if (code === 'tab_not_found' && error.navigationStage === 'tab_activation') {
         code = 'chat_tab_not_found';
+    } else if (code === 'method_not_found') {
+        code = 'orca_navigation_api_unavailable';
     }
     const stages = ['workspace_request', 'tab_activation', 'window_restore'];
     const safeAttempts = Array.isArray(error.attemptedStages) && error.attemptedStages.length <= stages.length

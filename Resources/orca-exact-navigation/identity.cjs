@@ -13,12 +13,11 @@ function parseSessionID(value) {
     return id.toLowerCase();
 }
 
-function resolveRuntimeStatus(response, supportedVersion) {
+function resolveRuntimeStatus(response) {
     requireEvidence(response?.ok === true, 'runtime_status_failed');
     const r = response.result;
     requireEvidence(r?.app?.running === true && r?.runtime?.reachable === true
         && r.runtime.state === 'ready', 'runtime_unavailable');
-    requireEvidence(r.runtime.appVersion === supportedVersion, 'unsupported_runtime_version');
     requireEvidence(typeof r.runtime.runtimeId === 'string' && r.runtime.runtimeId.length > 0
         && response._meta?.runtimeId === r.runtime.runtimeId, 'runtime_id_missing');
     return r.runtime.runtimeId;

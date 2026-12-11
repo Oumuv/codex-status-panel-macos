@@ -61,8 +61,6 @@ final class OrcaExactNavigationFeedback {
             message = "暂时无法完整检查 Orca 工作区列表，请稍后重试。"
         case "folder_sidebar_row_ambiguous", "folder_sidebar_unavailable", "folder_sidebar_invalid_request":
             message = "无法从 Orca 侧栏确认这个文件夹的位置。"
-        case "folder_sidebar_unsupported_version":
-            message = "此 Orca 版本尚未适配文件夹工作区定位。"
         case "folder_sidebar_press_unconfirmed":
             message = "已尝试切换文件夹，未能确认 Orca 的响应。"
         case "folder_open_plugin_unavailable":
@@ -85,8 +83,16 @@ final class OrcaExactNavigationFeedback {
             message = "暂时无法读取 Orca 的会话身份信息。请确认 Orca 正在运行。"
         case "task_identity_changed", "task_identity_transition", "task_identity_unsettled", "task_identity_head_unproven":
             message = "此任务的会话身份正在变化，本次定位已停止。请稍后重试。"
-        case "unsupported_orca_version", "unsupported_runtime_version":
-            message = "Orca 版本已变化，当前面板尚未适配此 Orca 版本。"
+        case "orca_cli_unavailable":
+            message = "未找到 Orca 自带的命令行工具，请检查 Orca.app 是否位于「应用程序」。"
+        case "runtime_unavailable", "runtime_restarting", "runtime_changed", "runtime_status_failed":
+            message = "暂时无法确认 Orca 的运行状态。请在 Orca 打开后重试。"
+        case "runtime_access_denied":
+            message = "面板暂时无法连接本机 Orca。"
+        case "orca_runtime_client_unavailable", "orca_runtime_pin_unavailable", "orca_navigation_api_unavailable",
+             "runtime_id_missing", "inventory_shape_invalid", "task_place_unproven", "publication_epoch_missing",
+             "snapshot_version_invalid":
+            message = "当前 Orca 未提供面板可核实的定位接口，请在 Orca 中打开目标聊天。"
         case "node_unavailable":
             message = "Orca 会话定位需要 Node.js，目前没有找到可用程序。"
         case "navigation_in_progress":

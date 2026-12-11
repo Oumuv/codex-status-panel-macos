@@ -31,15 +31,18 @@ test('full UUID required; prefixes are not sufficient', () => {
     assert.throws(() => parseSessionID(SID.slice(0, 8)), { code: 'invalid_session_id' });
 });
 
-test('installed CLI version does not substitute for the running backend version', () => {
+test('a ready local runtime uses consistent process identity across version changes', () => {
     const status = { ok: true, _meta: { runtimeId: 'runtime-1' }, result: {
         app: { running: true }, runtime: { reachable: true, state: 'ready', appVersion: '1.4.292', runtimeId: 'runtime-1' },
     } };
-    assert.equal(resolveRuntimeStatus(status, '1.4.292'), 'runtime-1');
-    const staleBackend = clone(status); staleBackend.result.runtime.appVersion = '1.4.291';
-    assert.throws(() => resolveRuntimeStatus(staleBackend, '1.4.292'), { code: 'unsupported_runtime_version' });
+    for (const version of ['1.4.292', '1.4.301', '1.4.304', '2.0.0-beta.1', undefined]) {
+        status.result.runtime.appVersion = version;
+        assert.equal(resolveRuntimeStatus(status), 'runtime-1');
+    }
     const differentRuntime = clone(status); differentRuntime._meta.runtimeId = 'runtime-2';
-    assert.throws(() => resolveRuntimeStatus(differentRuntime, '1.4.292'), { code: 'runtime_id_missing' });
+    assert.throws(() => resolveRuntimeStatus(differentRuntime), { code: 'runtime_id_missing' });
+    status.result.runtime.state = 'starting';
+    assert.throws(() => resolveRuntimeStatus(status), { code: 'runtime_unavailable' });
 });
 
 test('public identity responses must come from the pinned runtime when requested', () => {

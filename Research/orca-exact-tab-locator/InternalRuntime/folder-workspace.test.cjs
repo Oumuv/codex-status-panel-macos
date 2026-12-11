@@ -16,7 +16,7 @@ const fail = code => { throw Object.assign(new Error(code), { code }); };
 function fixture({ sidebarCode = 'folder_sidebar_row_not_visible', reply = receipt, pluginError } = {}) {
     const events = [];
     const options = {
-        orcaVersion: '1.4.301', remaining: () => 1900,
+        remaining: () => 1900,
         selectSidebar() {
             events.push('sidebar');
             if (sidebarCode) fail(sidebarCode);
@@ -55,23 +55,21 @@ test('folder plugin is skipped after sidebar success, ambiguous evidence or unce
     }
 });
 
-test('folder plugin refuses stale runtime, unsupported versions, invalid IDs or expired budget', async () => {
+test('folder plugin refuses stale runtime, invalid IDs or expired budget', async () => {
     const f = fixture();
     await assert.rejects(selectFolderWorkspace(tab, { ...window, runtimeID: 'changed' }, f.options),
-        { code: 'folder_sidebar_row_not_visible' });
-    await assert.rejects(selectFolderWorkspace(tab, window, { ...f.options, orcaVersion: '1.4.292' }),
         { code: 'folder_sidebar_row_not_visible' });
     await assert.rejects(selectFolderWorkspace({ ...tab, worktreeID: 'folder:synthetic\n' }, window, f.options),
         { code: 'folder_sidebar_row_not_visible' });
     await assert.rejects(selectFolderWorkspace(tab, window, { ...f.options, remaining: () => 0 }),
         { code: 'deadline_exceeded' });
-    assert.deepEqual(f.events, ['sidebar', 'sidebar', 'sidebar', 'sidebar']);
+    assert.deepEqual(f.events, ['sidebar', 'sidebar', 'sidebar']);
 });
 
 test('folder plugin reports unavailable separately and never repeats an uncertain request', async () => {
-    for (const pluginError of ['plugin_not_found', 'plugin_system_disabled', 'timeout', 'plugin_request_failed']) {
+    for (const [pluginError, unavailable] of [['method_not_found', true], ['plugin_not_found', true],
+        ['plugin_system_disabled', true], ['timeout', false], ['plugin_request_failed', false]]) {
         const f = fixture({ pluginError });
-        const unavailable = pluginError.startsWith('plugin_') && pluginError !== 'plugin_request_failed';
         await assert.rejects(f.run(), { code: unavailable ? 'folder_open_plugin_unavailable' : 'folder_open_plugin_unconfirmed' });
         assert.equal(f.events.filter(Array.isArray).length, 1);
         assert.equal(f.events.at(1), 'possibly delivered');
