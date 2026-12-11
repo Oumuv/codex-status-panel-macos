@@ -2,7 +2,7 @@
 
 面向 macOS 的菜单栏浮动面板，用于集中查看 Codex 额度、Codex/Pi CLI 任务状态和可选行情。面板可以跟随 Codex 桌面端窗口；没有可跟随窗口时会独立显示，并允许拖动和记忆位置。
 
-当前版本：`1.3.6`（build `15`）。支持 Apple Silicon 与 Intel Mac。
+当前版本：`1.3.7`（build `16`）。支持 Apple Silicon 与 Intel Mac。
 
 ## 主要功能
 
@@ -84,7 +84,7 @@ Pi 是可选依赖。没有安装 Pi 时，Codex 额度、Codex 任务、面板�
 
 - 点击右下角控制区域折叠面板；点击折叠面板可展开。
 - 点击可切换的额度值，循环切换额度周期。
-- 点击任务行，打开对应 Codex 线程或终端窗口。
+- 点击任务行，打开对应 Codex 线程、终端窗口或 Orca 聊天。
 - 面板处于独立显示状态时，拖动面板可以保存新位置。
 
 行情开关和独立面板位置保存在当前用户偏好中。菜单中保存过的行情开关优先于 JSON 中的初始默认值；“重置跟随位置”会清除已保存的独立位置。
@@ -259,6 +259,8 @@ PI_CODING_AGENT_DIR="$HOME/path/to/pi-agent" \
 ### 点击任务不能切换窗口
 
 Codex App 任务通过 `codex://` 链接打开；CLI 任务需要进程仍在运行并拥有 TTY。首次控制 Terminal 或 iTerm2 时，macOS 可能要求授予 Automation 权限。非交互 print/RPC 进程没有可聚焦终端时，面板只记录诊断日志。
+
+Orca 聊天定位支持 Orca 1.4.292 和 1.4.301，需要本机已有 Node.js，并在 macOS「隐私与安全性 → 辅助功能」中开启「Codex 状态面板」。点击会按任务身份定位聊天。若需要处理目标文件夹未在侧栏显示的情况，Orca 1.4.301 可在「Settings → Plugins → Development folders」添加并授权 ZIP 内的 `OrcaFolderOpenPlugin` 目录。请把插件目录保留在固定位置。定位失败时，面板会显示简短提示。
 
 ### 配置没有生效
 

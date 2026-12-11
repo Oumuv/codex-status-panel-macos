@@ -1,0 +1,11 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "codex-panel-folder-open-probe",
+  "name": "Codex 面板文件夹定位验证",
+  "version": "0.0.1",
+  "description": "Open one local folder workspace by its exact Orca ID.",
+  "engines": { "orca": ">=1.4.301" },
+  "main": "index.mjs",
+  "capabilities": [{ "kind": "workspace:write" }]
+}

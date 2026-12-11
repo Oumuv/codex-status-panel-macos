@@ -67,22 +67,19 @@ struct TaskProgressTarget: Equatable {
     let workingDirectory: String?
     let rolloutPath: String
     let processID: pid_t?
-    let orcaSessionID: String?
 
     init(
         threadID: String?,
         client: CodexTaskClient,
         workingDirectory: String?,
         rolloutPath: String,
-        processID: pid_t? = nil,
-        orcaSessionID: String? = nil
+        processID: pid_t? = nil
     ) {
         self.threadID = threadID
         self.client = client
         self.workingDirectory = workingDirectory
         self.rolloutPath = rolloutPath
         self.processID = processID
-        self.orcaSessionID = orcaSessionID
     }
 }
 
@@ -232,7 +229,6 @@ final class CodexTaskProgressReader {
         var activeResponseUserTitle: String?
         var taskStartedAt: Date?
         var taskEndedAt: Date?
-        var orcaSessionID: String?
     }
 
     private struct ParsedCacheEntry {
@@ -261,7 +257,6 @@ final class CodexTaskProgressReader {
     private let rolloutURLsProvider: (() -> [URL])?
     private let threadTitlesOverride: [String: String]?
     private let unreadThreadIDsOverride: Set<String>?
-    private let orcaTitleReader: OrcaTaskTitleReader
     private let maximumTailBytes: UInt64 = 1_048_576
     private let rolloutRescanInterval: TimeInterval = 5
     private let activeTaskFreshness: TimeInterval = 30 * 60
@@ -282,14 +277,12 @@ final class CodexTaskProgressReader {
         fileManager: FileManager = .default,
         rolloutURLsProvider: (() -> [URL])? = nil,
         threadTitlesOverride: [String: String]? = nil,
-        unreadThreadIDsOverride: Set<String>? = nil,
-        orcaTitleReader: OrcaTaskTitleReader = OrcaTaskTitleReader()
+        unreadThreadIDsOverride: Set<String>? = nil
     ) {
         self.fileManager = fileManager
         self.rolloutURLsProvider = rolloutURLsProvider
         self.threadTitlesOverride = threadTitlesOverride
         self.unreadThreadIDsOverride = unreadThreadIDsOverride
-        self.orcaTitleReader = orcaTitleReader
     }
 
     func read(at now: Date = Date()) -> TaskProgressSnapshot {
@@ -301,7 +294,6 @@ final class CodexTaskProgressReader {
         let threadTitles = threadTitlesOverride ?? readThreadTitleIndex()
         let unreadThreadIDs = unreadThreadIDsOverride ?? readUnreadThreadIDs()
         var items: [TaskProgressItem] = []
-        var orcaTitles: OrcaTaskTitleReader.Titles?
 
         let candidates = recentRollouts(at: now, unreadThreadIDs: unreadThreadIDs)
         for candidate in candidates {
@@ -316,26 +308,11 @@ final class CodexTaskProgressReader {
             else { continue }
 
             guard var item = snapshot.items.first, item.kind != .idle else { continue }
-            var resolvedTitle = Self.resolvedTitle(
+            let resolvedTitle = Self.resolvedTitle(
                 for: candidate.url,
                 indexedTitles: threadTitles,
                 fallback: item.title
             )
-            let sessionID = parsedCache[cacheKey]?.lifecycleState.orcaSessionID
-            if item.target?.client == .orca || sessionID != nil {
-                if orcaTitles == nil { orcaTitles = orcaTitleReader.read(at: now) }
-                let threadTitle = item.target?.client == .orca
-                    ? item.target?.threadID.flatMap { orcaTitles?.byThreadID[$0] } : nil
-                resolvedTitle = threadTitle
-                    ?? sessionID.flatMap { orcaTitles?.bySessionID[$0] } ?? resolvedTitle
-            }
-            let navigationTarget = item.target.map { target in
-                TaskProgressTarget(
-                    threadID: target.threadID, client: target.client,
-                    workingDirectory: target.workingDirectory, rolloutPath: target.rolloutPath,
-                    processID: target.processID, orcaSessionID: sessionID ?? target.orcaSessionID
-                )
-            }
             item = TaskProgressItem(
                 title: resolvedTitle,
                 kind: item.kind,
@@ -343,7 +320,7 @@ final class CodexTaskProgressReader {
                 statusOverride: item.statusOverride,
                 source: item.source,
                 taskID: item.taskID,
-                target: navigationTarget
+                target: item.target
             )
 
             items.append(item)
@@ -461,19 +438,6 @@ final class CodexTaskProgressReader {
             into: &entry,
             modificationDate: metadata.modificationDate
         )
-        // shortcut: 派发信息仅回查前 256 KiB；若 Orca 扩大初始化内容，再调整上限。
-        if startOffset > 0, target.client == .orca, entry.lifecycleState.orcaSessionID == nil,
-           let head = readData(from: url, offset: 0, byteCount: 262_144) {
-            lastReadDiagnostics.bytesRead += head.count
-            for line in head.split(separator: 0x0A) {
-                guard line.range(of: Data("Your Orca session ID is:".utf8)) != nil,
-                      let record = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
-                      let id = Self.orcaSessionID(from: record)
-                else { continue }
-                entry.lifecycleState.orcaSessionID = id
-                break
-            }
-        }
         entry.snapshot = Self.snapshot(
             from: entry.lifecycleState,
             modificationDate: metadata.modificationDate,
@@ -668,7 +632,6 @@ final class CodexTaskProgressReader {
         guard let payload = record["payload"] as? [String: Any],
               let payloadType = payload["type"] as? String
         else { return }
-        if let id = orcaSessionID(from: record) { state.orcaSessionID = id }
 
         if record["type"] as? String == "event_msg" {
             if payloadType == "user_message",
@@ -868,32 +831,6 @@ final class CodexTaskProgressReader {
     }
 
     private static let orcaWorkerPreamble = "You are working inside Orca,"
-
-    private static func orcaSessionID(from record: [String: Any]) -> String? {
-        guard let payload = record["payload"] as? [String: Any] else { return nil }
-        if record["type"] as? String == "event_msg", payload["type"] as? String == "user_message",
-           let message = payload["message"] as? String {
-            return orcaSessionID(from: message)
-        }
-        guard record["type"] as? String == "response_item", payload["type"] as? String == "message",
-              payload["role"] as? String == "user"
-        else { return nil }
-        for item in payload["content"] as? [[String: Any]] ?? [] {
-            if item["type"] as? String == "input_text", let text = item["text"] as? String,
-               let id = orcaSessionID(from: text) { return id }
-        }
-        return nil
-    }
-
-    private static func orcaSessionID(from message: String) -> String? {
-        guard message.hasPrefix(orcaWorkerPreamble) else { return nil }
-        let prefix = "Your Orca session ID is: orca_session_id:"
-        guard let line = message.components(separatedBy: .newlines).first(where: {
-            $0.hasPrefix(prefix)
-        }) else { return nil }
-        let value = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return OrcaTaskTitleReader.normalizedSessionID(value)
-    }
 
     private static func taskTitle(from rawMessage: String) -> String? {
         var value = rawMessage

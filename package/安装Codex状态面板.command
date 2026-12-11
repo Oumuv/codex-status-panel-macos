@@ -2,9 +2,19 @@
 emulate -L zsh
 setopt ERR_EXIT PIPE_FAIL NO_UNSET
 
+PRESERVE_PI=false
+if (( $# > 0 )); then
+  if (( $# != 1 )) || [[ "$1" != --preserve-pi ]]; then
+    print -u2 '用法：安装Codex状态面板.command [--preserve-pi]'
+    exit 2
+  fi
+  PRESERVE_PI=true
+fi
+
 ROOT="${0:A:h}"
 APP_SOURCE="$ROOT/panel/Codex 状态面板.app"
 APP_INFO_PLIST="$APP_SOURCE/Contents/Info.plist"
+APP_SOURCE_BINARY="$APP_SOURCE/Contents/MacOS/CodexStatusPanel"
 APP_DEST="$HOME/Applications/Codex 状态面板.app"
 APP_BINARY="$APP_DEST/Contents/MacOS/CodexStatusPanel"
 LABEL="io.github.mayday-materials.codex-status-panel"
@@ -134,7 +144,7 @@ if (( MACOS_MAJOR < 12 || (MACOS_MAJOR == 12 && MACOS_MINOR < 3) )); then
   fail "需要 macOS 12.3 或更高版本，当前版本为 $MACOS_VERSION。"
 fi
 
-[[ -d "$APP_SOURCE" && -x "$APP_SOURCE/Contents/MacOS/CodexStatusPanel" \
+[[ -d "$APP_SOURCE" && -x "$APP_SOURCE_BINARY" \
       && -f "$APP_INFO_PLIST" ]] \
   || fail "面板 App 文件不完整，请重新解压整个分享包。"
 [[ -f "$PLIST_SOURCE" && -f "$CONFIG_SOURCE" && -f "$PI_EXTENSION_SOURCE" ]] \
@@ -151,7 +161,7 @@ echo "正在安装 Codex 状态面板（macOS Universal 开源版 $PANEL_VERSION
 ARCH="$(/usr/bin/uname -m)"
 [[ "$ARCH" == "arm64" || "$ARCH" == "x86_64" ]] \
   || fail "不支持当前 Mac 架构：$ARCH。"
-/usr/bin/lipo "$APP_SOURCE/Contents/MacOS/CodexStatusPanel" -verify_arch "$ARCH" \
+/usr/bin/lipo "$APP_SOURCE_BINARY" -verify_arch "$ARCH" \
   || fail "面板不包含 $ARCH 架构。"
 /usr/bin/plutil -lint "$PLIST_SOURCE" >/dev/null \
   || fail "启动项模板格式异常，请重新下载分享包。"
@@ -162,9 +172,7 @@ mkdir -p "$HOME/Applications" \
   "$HOME/Library/LaunchAgents" \
   "$HOME/Library/Logs" \
   "$HEALTH_DIR" \
-  "$CONFIG_DIR" \
-  "$PI_EXTENSION_DIR" \
-  "$PI_STATE_DIR"
+  "$CONFIG_DIR"
 
 for EXISTING_PLIST in "$HOME/Library/LaunchAgents"/*.plist(N); do
   EXISTING_LABEL="$(/usr/bin/plutil -extract Label raw "$EXISTING_PLIST" 2>/dev/null || true)"
@@ -185,7 +193,11 @@ terminate_existing_panel_processes
 /bin/rm -rf "$APP_DEST"
 /usr/bin/ditto "$APP_SOURCE" "$APP_DEST"
 /usr/bin/xattr -dr com.apple.quarantine "$APP_DEST" 2>/dev/null || true
-/usr/bin/codesign --force --deep --sign - "$APP_DEST" >/dev/null
+# 保留构建产物的代码签名，使 macOS 能按同一签名身份识别更新。
+/usr/bin/codesign --verify --deep --strict "$APP_DEST" \
+  || fail "已复制的面板签名校验失败，请重新解压整个分享包。"
+/usr/bin/cmp -s "$APP_SOURCE_BINARY" "$APP_BINARY" \
+  || fail "已复制的面板二进制与安装包不一致。"
 /bin/rm -f "$HEALTH_PATH"
 
 if [[ ! -f "$CONFIG_PATH" ]]; then
@@ -195,10 +207,15 @@ else
   echo "保留已有配置：$CONFIG_PATH"
 fi
 
-/bin/cp "$PI_EXTENSION_SOURCE" "$PI_EXTENSION_DEST"
-/bin/chmod 600 "$PI_EXTENSION_DEST"
-/bin/chmod 700 "$PI_STATE_DIR"
-echo "已安装 Pi CLI 状态桥接：$PI_EXTENSION_DEST"
+if [[ "$PRESERVE_PI" == true ]]; then
+  echo "保留 Pi CLI 状态桥接和运行状态。"
+else
+  mkdir -p "$PI_EXTENSION_DIR" "$PI_STATE_DIR"
+  /bin/cp "$PI_EXTENSION_SOURCE" "$PI_EXTENSION_DEST"
+  /bin/chmod 600 "$PI_EXTENSION_DEST"
+  /bin/chmod 700 "$PI_STATE_DIR"
+  echo "已安装 Pi CLI 状态桥接：$PI_EXTENSION_DEST"
+fi
 
 /bin/cp "$PLIST_SOURCE" "$PLIST_DEST"
 /usr/bin/plutil -replace ProgramArguments.0 -string "$APP_BINARY" "$PLIST_DEST"
