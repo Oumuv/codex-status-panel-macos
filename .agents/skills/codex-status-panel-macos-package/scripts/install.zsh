@@ -13,7 +13,6 @@ ARCHIVE=${1:A}
 [[ -f "$ARCHIVE" ]]
 if [[ "$MODE" == --verify-only ]]; then
     RUN_DIR=$(mktemp -d)
-    trap '/bin/rm -rf "$RUN_DIR"' EXIT
 else
     RUN_DIR=$(mktemp -d "${ARCHIVE:h}/install.XXXXXXXX")
     print -r -- "安装记录 $RUN_DIR"
@@ -21,6 +20,14 @@ fi
 
 PACKAGE_NAME=Codex状态面板-macOS
 PACKAGE="$RUN_DIR/$PACKAGE_NAME"
+if [[ "$MODE" == --verify-only ]]; then
+    trap '/bin/rm -rf "$RUN_DIR"' EXIT
+else
+    trap '/bin/rm -rf "$PACKAGE"' EXIT
+fi
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 APP_NAME='Codex 状态面板.app'
 BINARY='Contents/MacOS/CodexStatusPanel'
 PACKAGE_APP="$PACKAGE/panel/$APP_NAME"
@@ -79,6 +86,9 @@ fi
 PI_EXTENSION="$PI_AGENT_DIR/extensions/$LABEL.ts"
 PI_STATE="$CONFIG_DIR/pi-sessions"
 BACKUP="$RUN_DIR/backup"
+ROLLBACK_DIR="$HOME/Library/Application Support/CodexStatusPanelBackups/package-skill"
+ROLLBACK_ZIP="$ROLLBACK_DIR/previous.zip"
+PENDING=''
 LOCK="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)$LABEL.install.lock"
 INSTALL_OPTIONS=()
 PI_STATE_EXISTED=false
@@ -132,13 +142,18 @@ restore_installation() {
 
 finish() {
     local result=$1
+    trap '' INT TERM HUP
     if (( result != 0 )) && [[ "$STARTED_INSTALL" == true ]]; then
         if restore_installation; then
             print -u2 '安装失败，已恢复安装前的文件和启动项。'
         else
             print -u2 -r -- "自动恢复未完成，备份位于 $BACKUP"
+            /bin/rmdir "$LOCK"
+            return "$result"
         fi
     fi
+    /bin/rm -rf "$PACKAGE" "$BACKUP" "$RUN_DIR/failed-install.app" "$RUN_DIR/verify-backup"
+    if [[ -n "$PENDING" ]]; then /bin/rm -rf "$PENDING"; fi
     /bin/rmdir "$LOCK"
     return "$result"
 }
@@ -195,6 +210,16 @@ if [[ -f "$PI_EXTENSION" ]]; then
 fi
 PACKAGE_SHA=$(sha256 "$PACKAGE_APP/$BINARY")
 printf '%s\n' "config_before=$CONFIG_BEFORE" "package_binary=$PACKAGE_SHA" > "$RUN_DIR/checksums.txt"
+if [[ -d "$BACKUP/$APP_NAME" ]]; then
+    # Check the archive before uninstalling. Publish it only after acceptance.
+    /bin/mkdir -p "$ROLLBACK_DIR"
+    [[ ! -L "$ROLLBACK_DIR" && ! -L "$ROLLBACK_ZIP" && ! -d "$ROLLBACK_ZIP" ]]
+    PENDING=$(mktemp -d "$ROLLBACK_DIR/.pending.XXXXXXXX")
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$BACKUP" "$PENDING/previous.zip"
+    /usr/bin/ditto -x -k "$PENDING/previous.zip" "$RUN_DIR/verify-backup"
+    /usr/bin/diff -rq "$BACKUP" "$RUN_DIR/verify-backup/backup"
+    /bin/rm -rf "$RUN_DIR/verify-backup"
+fi
 STARTED_INSTALL=true
 "$UNINSTALLER" --preserve-pi </dev/null > "$RUN_DIR/uninstall.log" 2>&1
 [[ ! -e "$APP" && ! -e "$AGENT_DIR/$LABEL.plist" ]]
@@ -213,9 +238,13 @@ if ! /bin/zsh "$RUN_DIR/check-offline.zsh" </dev/null > "$RUN_DIR/install-check.
     /usr/bin/grep -E '^[✓✗]' "$RUN_DIR/install-check.log" >&2 || true
     exit 1
 fi
-STARTED_INSTALL=false
 for PREVIEW in multiple completed; do
     "$APP/$BINARY" --render-preview "$RUN_DIR/installed-$PREVIEW.png" --preview-task "$PREVIEW" --fixture-panel-config "$DEFAULT_CONFIG" >/dev/null
     /usr/bin/cmp "$RUN_DIR/package-$PREVIEW.png" "$RUN_DIR/installed-$PREVIEW.png"
 done
+if [[ -n "$PENDING" ]]; then
+    /bin/mv -f "$PENDING/previous.zip" "$ROLLBACK_ZIP"
+    print -r -- "安装前备份 $ROLLBACK_ZIP"
+fi
+STARTED_INSTALL=false
 print -r -- '安装检查、配置和二进制 SHA-256、预览对比均已通过。'

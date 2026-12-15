@@ -38,7 +38,7 @@ if [[ -z "${DEVELOPER_DIR:-}" ]] && ! supports_universal_swift; then
   done
 fi
 
-APP="$ROOT/build/Codex 状态面板.app"
+APP="${3:-$ROOT/build}/Codex 状态面板.app"
 CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
@@ -52,7 +52,12 @@ if (( ${#SWIFT_SOURCES[@]} == 0 )); then
   exit 1
 fi
 
-/bin/rm -rf "$APP"
+if [[ -n "${3:-}" ]]; then
+  /bin/mkdir -p "${APP:h}"
+  /bin/mkdir "$APP"
+else
+  /bin/rm -rf "$APP"
+fi
 /bin/mkdir -p "$MACOS" "$RESOURCES"
 /usr/bin/ditto "$ROOT/Resources" "$RESOURCES"
 /bin/mv "$RESOURCES/Info.plist" "$CONTENTS/Info.plist"

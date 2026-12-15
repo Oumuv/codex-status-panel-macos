@@ -3,9 +3,7 @@ set -euo pipefail
 
 TOOLS="${0:A:h}"
 ROOT="${1:A}"
-APP="$ROOT/build/Codex 状态面板.app"
-STAGE_ROOT="$ROOT/build/release"
-STAGE="$STAGE_ROOT/Codex状态面板-macOS"
+DIST="${2:-$ROOT/dist}"
 LABEL="io.github.mayday-materials.codex-status-panel"
 
 VERSION="$(
@@ -16,21 +14,25 @@ VERSION="$(
   echo "构建产物缺少 CFBundleShortVersionString" >&2
   exit 1
 }
-OUT="$ROOT/dist/Codex-Status-Panel-macOS-Universal-v$VERSION.zip"
+OUT="$DIST/Codex-Status-Panel-macOS-Universal-v$VERSION.zip"
 if [[ -e "$OUT" || -L "$OUT" ]]; then
   echo "同版本安装包已存在：$OUT" >&2
   exit 1
 fi
 
-"$TOOLS/build-app.zsh" "$ROOT" --require-signing-identity >/dev/null
+/bin/mkdir -p "$DIST"
+TEMP_OUTPUT=$(mktemp -d "$DIST/.package.XXXXXXXX")
+trap '/bin/rm -rf "$TEMP_OUTPUT"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+STAGE="$TEMP_OUTPUT/Codex状态面板-macOS"
+APP="$STAGE/panel/Codex 状态面板.app"
+"$TOOLS/build-app.zsh" "$ROOT" --require-signing-identity "$STAGE/panel" >/dev/null
 for ARCH in arm64 x86_64; do
   /usr/bin/lipo "$APP/Contents/MacOS/CodexStatusPanel" -verify_arch "$ARCH"
 done
 
-/bin/rm -rf "$STAGE"
-/bin/mkdir -p "$STAGE/panel" "$ROOT/dist"
-
-/usr/bin/ditto "$APP" "$STAGE/panel/Codex 状态面板.app"
 /bin/cp "$ROOT/Resources/$LABEL.plist.in" "$STAGE/panel/$LABEL.plist.in"
 /bin/cp "$ROOT/Resources/default-panel-config.json" "$STAGE/panel/default-panel-config.json"
 /bin/cp "$ROOT/Resources/pi-status-bridge.ts" "$STAGE/panel/pi-status-bridge.ts"
@@ -57,8 +59,6 @@ done
     while IFS= read -r file; do /usr/bin/shasum -a 256 "$file"; done > CHECKSUMS-SHA256.txt
 )
 
-TEMP_OUTPUT=$(mktemp -d "$ROOT/dist/.package.XXXXXXXX")
-trap '/bin/rm -rf "$TEMP_OUTPUT"' EXIT
 /usr/bin/ditto -c -k --norsrc --keepParent "$STAGE" "$TEMP_OUTPUT/panel.zip"
 "$TOOLS/install.zsh" "$TEMP_OUTPUT/panel.zip" --verify-only >&2
 /bin/ln "$TEMP_OUTPUT/panel.zip" "$OUT"

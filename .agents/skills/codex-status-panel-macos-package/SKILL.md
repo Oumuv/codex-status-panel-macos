@@ -12,4 +12,10 @@ description: 为 Codex 状态面板 macOS 项目更新版本、签名打包或�
 3. 包含 Orca 定位变更时，在同一来源运行 `/bin/zsh Research/orca-exact-tab-locator/verify-offline.sh`。其他功能验证按目标仓库规则执行。正式发布包运行仓库隐私审计。
 4. 本机安装调用 `scripts/install.zsh <ZIP>`。脚本在卸载前检查新版是否满足现装版的签名要求，再备份旧安装和用户配置、依次运行包内卸载与安装、校验签名及 SHA-256、检查启动状态并生成安装预览。首次从临时签名迁移到固定签名时使用 `--migrate-signing`，安装后由用户在系统设置授权一次。用下一次不同构建重装，在实际启动的面板中点击 Orca 任务，确认授权是否沿用。
 
-本 Skill 随 Git 提交进入其他 worktree 或克隆。可从任意目录传入仓库路径，签名工具从当前 Skill 的 `signing/local/` 读取本机配置。手动迁移 Skill 时复制版本控制中的文件，签名材料按[签名说明](references/signing.md)单独迁移。安装备份保存在各次运行创建的私有目录。
+## 产物与清理
+
+- 打包以脚本输出的 ZIP 路径为准。目标仓库的 `dist/` 保存版本 ZIP，同版本已存在时停止。私有 `build/package.*/` 保留来源提交和可选补丁。脚本退出时清理自己的源码快照、构建和解压目录。不要再嵌套复制工作区、手工解压留档或备份整个配置目录。
+- 仅验包用 `install.zsh <ZIP> --verify-only`。重装保留校验记录、日志和预览，全部通过后才将安装前的 App、配置和启动项等轮换到 `~/Library/Application Support/CodexStatusPanelBackups/package-skill/previous.zip`。此私有备份含用户数据，不可分发。首次安装没有旧 App 时不轮换。
+- 恢复失败时保留现场并报告备份位置。额外验收用本次创建的临时目录，退出时清理其中的 App，核对 ZIP、回滚备份及验收材料仍在。独立开发构建的 `build/Codex 状态面板.app` 供自测使用，验收结束后仅清理本次新建且不再使用的副本。不要批量删除历史备份或其他工作区的产物。
+
+本 Skill 随 Git 提交进入其他 worktree 或克隆。可从任意目录传入仓库路径，签名工具从当前 Skill 的 `signing/local/` 读取本机配置。手动迁移 Skill 时复制版本控制中的文件，签名材料按[签名说明](references/signing.md)单独迁移。

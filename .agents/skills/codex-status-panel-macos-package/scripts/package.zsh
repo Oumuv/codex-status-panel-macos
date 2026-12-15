@@ -21,8 +21,12 @@ fi
 mkdir -p "$REPO/build"
 RUN_DIR=$(mktemp -d "$REPO/build/package.XXXXXXXX")
 SOURCE="$RUN_DIR/source"
+trap '/bin/rm -rf "$SOURCE"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 mkdir "$SOURCE"
-print -u2 -r -- "构建目录 $RUN_DIR"
+print -u2 -r -- "构建记录 $RUN_DIR"
 print -r -- "$REV" > "$RUN_DIR/source-commit.txt"
 git -C "$REPO" archive "$REV" | /usr/bin/tar -xf - -C "$SOURCE"
 if [[ "${2:-}" == --working-tree ]]; then
@@ -42,4 +46,4 @@ BUILD=$(/usr/bin/plutil -extract CFBundleVersion raw "$INFO")
     exit 1
 }
 
-exec "${0:A:h}/assemble-package.zsh" "$SOURCE"
+"${0:A:h}/assemble-package.zsh" "$SOURCE" "$REPO/dist"
