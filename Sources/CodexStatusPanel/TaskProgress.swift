@@ -160,13 +160,15 @@ struct TaskProgressSnapshot: Equatable {
     static func uniqueItems(_ sourceItems: [TaskProgressItem]) -> [TaskProgressItem] {
         var seenItems = Set<String>()
         return sourceItems.filter { item in
+            if let id = taskAttentionIdentifier(for: item) {
+                return seenItems.insert(id).inserted
+            }
             let normalizedTitle = item.title
                 .components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
                 .lowercased()
-            let key = taskAttentionIdentifier(for: item)
-                ?? "\(item.source.rawValue):title:\(normalizedTitle)"
+            let key = "\(item.source.rawValue):title:\(normalizedTitle)"
             return seenItems.insert(key).inserted
         }
     }

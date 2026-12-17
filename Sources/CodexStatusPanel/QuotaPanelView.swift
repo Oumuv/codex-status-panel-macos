@@ -1502,25 +1502,12 @@ final class QuotaPanelView: NSView {
         didSet { needsDisplay = true }
     }
     var errorText: String? { didSet { needsDisplay = true } }
-    private(set) var taskProgress = TaskProgressSnapshot.reading {
-        didSet {
-            if taskProgress != oldValue {
-                needsDisplay = true
-                needsLayout = true
-                window?.invalidateCursorRects(for: self)
-            }
-        }
-    }
+    private(set) var taskProgress = TaskProgressSnapshot.reading
     var showsMarketPrices = false {
         didSet { needsDisplay = true }
     }
     var showsStockPrices = false {
-        didSet {
-            toolTip = showsStockPrices
-                ? "A 股数据来源：东方财富。行情可能延迟，数据不构成投资建议。"
-                : nil
-            needsDisplay = true
-        }
+        didSet { needsDisplay = true }
     }
     var stockQuotePresentations: [StockQuotePresentation] = [] {
         didSet { needsDisplay = true }
@@ -1587,7 +1574,7 @@ final class QuotaPanelView: NSView {
     )
     private var taskRowAttentionViews: [String: TaskAttentionRowView] = [:]
     private let collapsedTaskAttentionView = CollapsedTaskAttentionView(frame: .zero)
-    private var attentionItems = TaskProgressSnapshot.reading.items
+    private var lastTaskResult: TaskProgressReadResult?
     private var taskListItems = TaskProgressSnapshot.reading.items
     private var taskScroll = TaskListScrollState()
     private var taskScrollTimer: Timer?
@@ -1602,6 +1589,25 @@ final class QuotaPanelView: NSView {
     }
     private var maximumTaskScrollOffset: CGFloat {
         CGFloat(max(0, taskListItems.count - maximumVisibleTaskRows)) * taskProgressRowHeight
+    }
+
+    private var taskScrollTrack: CGRect {
+        let viewport = taskListViewport(in: panelBodyRect())
+        return CGRect(x: viewport.maxX - 2.5, y: viewport.minY + 4,
+                      width: 2, height: viewport.height - 8)
+    }
+
+    var taskScrollThumb: CGRect? {
+        guard !isCollapsed, maximumTaskScrollOffset > 0 else { return nil }
+        let track = taskScrollTrack
+        let height = max(12, track.height * CGFloat(maximumVisibleTaskRows) / CGFloat(taskListItems.count))
+        let travel = (track.height - height) * taskScroll.offset / maximumTaskScrollOffset
+        return CGRect(x: track.minX, y: track.minY + travel, width: track.width, height: height)
+    }
+
+    var collapsedTaskCount: String? {
+        let count = ballActivity.counts.values.reduce(0, +)
+        return count == 0 ? nil : count > 99 ? "99+" : String(count)
     }
 
     private func taskListViewport(in body: NSRect) -> NSRect {
@@ -1623,9 +1629,7 @@ final class QuotaPanelView: NSView {
     private var celebrationLifetime = TaskCelebrationLifetime()
     private var celebrationStopWorkItem: DispatchWorkItem?
 
-    private var ballActivity: TaskBallActivity {
-        TaskBallActivity(items: attentionItems, visibleCount: taskProgress.items.count)
-    }
+    private var ballActivity = TaskBallActivity(items: TaskProgressSnapshot.reading.items, visibleCount: 1)
 
     private static let taskBallSpecifications: [(
         kind: TaskProgressKind,
@@ -1739,22 +1743,31 @@ final class QuotaPanelView: NSView {
         _ result: TaskProgressReadResult,
         events: [TaskAttentionEvent] = []
     ) {
-        attentionItems = result.allItems
+        guard lastTaskResult != result || !events.isEmpty else { return }
+        lastTaskResult = result
         let items = TaskProgressSnapshot.uniqueItems(
             result.allItems.isEmpty ? result.snapshot.items : result.allItems
         )
         let previousRenderedItems = renderedTaskItems
         let previousOffset = taskScroll.offset
+        let previousActivity = ballActivity
         let changed = items != taskListItems
         taskListItems = items
         if changed {
             stopTaskScrolling()
             stopTaskBallClicks()
         }
-        taskProgress = .displaying(Array(taskListItems.dropFirst(taskRowOffset)))
+        updateTaskWindow()
+        ballActivity = TaskBallActivity(uniqueItems: result.allItems.isEmpty ? [] : items,
+                                        visibleCount: taskProgress.items.count)
         if previousRenderedItems != renderedTaskItems || previousOffset != taskScroll.offset {
             needsDisplay = true
             needsLayout = true
+            window?.invalidateCursorRects(for: self)
+        } else if isCollapsed && previousActivity != ballActivity {
+            needsDisplay = true
+        } else if previousActivity.overflowCount != ballActivity.overflowCount {
+            setNeedsDisplay(taskScrollTrack)
         }
         enqueueAttentionEvents(events)
         updateTaskAnimationState()
@@ -1771,13 +1784,14 @@ final class QuotaPanelView: NSView {
     }
 
     func scrollTaskList(by deltaY: CGFloat, at point: NSPoint, animated: Bool = false) {
-        guard !isCollapsed, maximumTaskScrollOffset > 0, deltaY.isFinite,
+        guard !isCollapsed, maximumTaskScrollOffset > 0, deltaY.isFinite, deltaY != 0,
               taskListViewport(in: panelBodyRect()).contains(point) else { return }
         interactionHoverPoint = point
         if !animated { stopTaskScrolling() }
+        let oldOffset = taskScroll.offset
         taskScroll.scroll(by: -deltaY, maximum: maximumTaskScrollOffset,
                           animated: animated, at: CACurrentMediaTime())
-        presentTaskScrollPosition()
+        if oldOffset != taskScroll.offset { presentTaskScrollPosition() }
         if taskScroll.isAnimating && taskScrollTimer == nil {
             let timer = Timer(timeInterval: 1 / 120, repeats: true) { [weak self] _ in
                 guard let self else { return }
@@ -1796,12 +1810,17 @@ final class QuotaPanelView: NSView {
         taskScroll.stop(maximum: maximumTaskScrollOffset)
     }
 
+    private func updateTaskWindow() {
+        let rows = taskListItems.dropFirst(taskRowOffset).prefix(maximumVisibleTaskRows)
+        taskProgress = rows.isEmpty ? .idle : TaskProgressSnapshot(items: Array(rows))
+    }
+
     private func presentTaskScrollPosition() {
-        taskProgress = .displaying(Array(taskListItems.dropFirst(taskRowOffset)))
-        needsDisplay = true
-        needsLayout = true
+        updateTaskWindow()
+        let viewport = taskListViewport(in: panelBodyRect())
+        setNeedsDisplay(viewport)
         syncTaskAttentionRowViews()
-        layoutSubtreeIfNeeded()
+        layoutTaskRows(in: panelBodyRect())
         updateInteractionHover(at: interactionHoverPoint, animated: false)
         window?.invalidateCursorRects(for: self)
     }
@@ -1896,9 +1915,8 @@ final class QuotaPanelView: NSView {
         if !isCollapsed {
             taskBallViews.values.forEach { $0.prepareEnergyPreviewFrame() }
         }
-        let showsCompletionCelebration = dominantTaskProgressKind(
-            in: attentionItems
-        ) == .completed && usesLayeredTaskBalls && !isCollapsed
+        let showsCompletionCelebration = ballActivity.dominantKind == .completed
+            && usesLayeredTaskBalls && !isCollapsed
         taskCompletionCelebrationView.preparePreviewFrame(
             visible: showsCompletionCelebration
         )
@@ -2033,6 +2051,11 @@ final class QuotaPanelView: NSView {
             taskCompletionCelebrationView.updateCenter(visualCenter)
         }
 
+        layoutTaskRows(in: bodyRect)
+        collapsedTaskAttentionView.frame = bodyRect.insetBy(dx: 1, dy: 1)
+    }
+
+    private func layoutTaskRows(in bodyRect: NSRect) {
         let viewport = taskListViewport(in: bodyRect)
         taskListClipView.frame = viewport
         taskListClipView.isHidden = isCollapsed
@@ -2044,8 +2067,6 @@ final class QuotaPanelView: NSView {
                 .offsetBy(dx: -viewport.minX, dy: -viewport.minY)
             rowView.alphaValue = isCollapsed ? 0 : 1
         }
-
-        collapsedTaskAttentionView.frame = bodyRect.insetBy(dx: 1, dy: 1)
     }
 
     private func syncTaskAttentionRowViews() {
@@ -2507,13 +2528,13 @@ final class QuotaPanelView: NSView {
         }
 
         if isCollapsed {
-            let label = "展开"
-            let labelFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            let label = collapsedTaskCount.map { "展开 \($0)" } ?? "展开"
+            let labelFont = NSFont.monospacedDigitSystemFont(ofSize: collapsedTaskCount == nil ? 11 : 9, weight: .semibold)
             let labelHeight = (label as NSString).size(withAttributes: [.font: labelFont]).height
             drawText(
                 label,
                 in: NSRect(
-                    x: bodyRect.minX,
+                    x: bodyRect.minX + (collapsedTaskCount == nil ? 0 : 4),
                     y: bodyRect.midY - labelHeight / 2,
                     width: bodyRect.width,
                     height: labelHeight
@@ -2523,7 +2544,7 @@ final class QuotaPanelView: NSView {
                 alignment: .center
             )
             drawCollapsedTaskIndicator(
-                kind: dominantTaskProgressKind(in: attentionItems),
+                kind: ballActivity.dominantKind,
                 in: bodyRect
             )
             return
@@ -2598,7 +2619,6 @@ final class QuotaPanelView: NSView {
             let rowRect = presentedTaskRowRect(index: index, in: bodyRect)
             drawTaskProgressItem(
                 item,
-                index: index,
                 y: rowRect.minY + 7,
                 separatorY: rowRect.minY,
                 contentX: contentX,
@@ -2606,6 +2626,12 @@ final class QuotaPanelView: NSView {
             )
         }
         NSGraphicsContext.restoreGraphicsState()
+        if let thumb = taskScrollThumb {
+            NSColor.white.withAlphaComponent(0.11).setFill()
+            NSBezierPath(roundedRect: taskScrollTrack, xRadius: 1.25, yRadius: 1.25).fill()
+            NSColor.white.withAlphaComponent(0.52).setFill()
+            NSBezierPath(roundedRect: thumb, xRadius: 1.25, yRadius: 1.25).fill()
+        }
         let taskSectionHeight = taskProgressRowHeight
             * CGFloat(max(1, taskProgress.items.count))
         var nextMarketY = bodyRect.minY + 100 + taskSectionHeight
@@ -2706,6 +2732,13 @@ final class QuotaPanelView: NSView {
         updateInteractionHover(at: nil)
     }
 
+    private func taskRowIndex(at point: NSPoint, in body: CGRect) -> Int? {
+        guard taskListViewport(in: body).contains(point) else { return nil }
+        return renderedTaskItems.indices.first {
+            presentedTaskRowRect(index: $0, in: body).contains(point)
+        }
+    }
+
     func interactionTarget(at point: NSPoint) -> PanelInteractionTarget? {
         guard !isCollapsed else { return nil }
         let bodyRect = panelBodyRect()
@@ -2724,10 +2757,7 @@ final class QuotaPanelView: NSView {
                 }
             }
         }
-        if taskListViewport(in: bodyRect).contains(point),
-           let index = renderedTaskItems.indices.first(where: {
-               presentedTaskRowRect(index: $0, in: bodyRect).contains(point)
-           }), renderedTaskItems[index].target != nil {
+        if let index = taskRowIndex(at: point, in: bodyRect), renderedTaskItems[index].target != nil {
             return .task(index)
         }
         return nil
@@ -2735,9 +2765,30 @@ final class QuotaPanelView: NSView {
 
     var interactionAnimationCount: Int { interactionHoverLayer.animationKeys()?.count ?? 0 }
 
+    private func hint(at point: NSPoint, target: PanelInteractionTarget?) -> String? {
+        guard !isCollapsed else { return nil }
+        let body = panelBodyRect()
+        if target == .quota { return "切换额度周期" }
+        if let index = taskRowIndex(at: point, in: body) {
+            let item = taskListItems[taskRowOffset + index]
+            guard item.kind != .idle else { return nil }
+            let position = maximumTaskScrollOffset > 0
+                ? " · 第 \(taskRowOffset + index + 1)/\(taskListItems.count) 项，可滚动" : ""
+            let action = item.target == nil ? "" : " · 点击打开会话"
+            return "\(item.title)\n\(item.statusText)\(position)\(action)"
+        }
+        let stockTop = taskListViewport(in: body).maxY + (showsMarketPrices ? 2 * marketPriceRowHeight : 0)
+        if showsStockPrices && body.contains(point) && point.y >= stockTop {
+            return "A 股数据来源：东方财富。行情可能延迟，数据不构成投资建议。"
+        }
+        return nil
+    }
+
     func updateInteractionHover(at point: NSPoint?, animated: Bool = true) {
         interactionHoverPoint = point
         let target = point.flatMap { interactionTarget(at: $0) }
+        let nextHint = point.flatMap { hint(at: $0, target: target) }
+        if toolTip != nextHint { toolTip = nextHint }
         let bodyRect = panelBodyRect()
         let rect: CGRect
         let kind: TaskProgressKind?
@@ -3002,7 +3053,7 @@ final class QuotaPanelView: NSView {
                 xRadius: 2,
                 yRadius: 2
             )
-            NSColor.black.withAlphaComponent(0.30).setFill()
+            NSColor.white.withAlphaComponent(0.17).setFill()
             track.fill()
 
             let fillWidth = percent == 0
@@ -3252,10 +3303,10 @@ final class QuotaPanelView: NSView {
         guard kind != .idle else { return }
         let color = taskAttentionColor(for: kind)
         let dotRect = NSRect(
-            x: bodyRect.maxX - 13,
-            y: bodyRect.minY + 8,
-            width: 6,
-            height: 6
+            x: bodyRect.minX + 6,
+            y: bodyRect.midY - 2.5,
+            width: 5,
+            height: 5
         )
         color.withAlphaComponent(0.24).setFill()
         NSBezierPath(ovalIn: dotRect.insetBy(dx: -2, dy: -2)).fill()
@@ -3265,7 +3316,6 @@ final class QuotaPanelView: NSView {
 
     private func drawTaskProgressItem(
         _ item: TaskProgressItem,
-        index: Int,
         y: CGFloat,
         separatorY: CGFloat,
         contentX: CGFloat,
@@ -3282,6 +3332,13 @@ final class QuotaPanelView: NSView {
         separator.stroke()
 
         let color = taskProgressColor(for: item.kind)
+        let urgent = item.kind == .waitingForInput || item.kind == .failed
+        if urgent {
+            let band = NSRect(x: contentX - 4, y: separatorY + 1,
+                              width: contentWidth + 8, height: taskProgressRowHeight - 2)
+            color.withAlphaComponent(0.095).setFill()
+            NSBezierPath(roundedRect: band, xRadius: 4, yRadius: 4).fill()
+        }
         let taskIcon: NSImage?
         switch item.kind {
         case .running:
@@ -3335,10 +3392,10 @@ final class QuotaPanelView: NSView {
                 height: 15
             ),
             font: .systemFont(
-                ofSize: 9.4,
-                weight: index == 0 ? .semibold : .medium
+                ofSize: 10,
+                weight: urgent ? .semibold : .medium
             ),
-            color: NSColor.white.withAlphaComponent(0.84)
+            color: NSColor.white.withAlphaComponent(urgent ? 1 : 0.90)
         )
     }
 

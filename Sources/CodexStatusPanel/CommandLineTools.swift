@@ -2663,6 +2663,8 @@ func runTaskProgressSelfTest() -> Never {
         && hoverRepaintRequests == 0 && hoverView.interactionAnimationCount == 0
     hoverRepaintObservation.invalidate()
     let interactionChecks = [
+        hoverView.toolTip?.contains(attentionRunning.title) == true,
+        hoverView.collapsedTaskCount == "2" && hoverView.taskScrollThumb == nil,
         hoverView.interactionTarget(at: hoverPoint) == .task(0),
         hoverView.hoveredInteraction == .task(0),
         hoverView.interactionTarget(at: CGPoint(x: hoverBody.maxX - 29, y: hoverBody.minY + 16)) == .collapse,
@@ -2710,6 +2712,8 @@ func runTaskProgressSelfTest() -> Never {
     let hiddenChangesDoNotRepaint = overflowRepaintRequests == 0
     overflowRepaintObservation.invalidate()
     var scrollChecks = [hiddenChangesDoNotRepaint]
+    let topThumb = hoverView.taskScrollThumb
+    scrollChecks.append(topThumb != nil && hoverView.collapsedTaskCount == "7")
     let originalSize = hoverView.frame.size
     let rowHeight = taskProgressRowHeight
     hoverView.scrollTaskList(by: -rowHeight, at: .zero)
@@ -2727,6 +2731,8 @@ func runTaskProgressSelfTest() -> Never {
     scrollChecks.append(hoverView.taskProgress.items == Array(sameStateItems[2...6])
         && hoverView.frame.size == originalSize && hoverView.hoveredInteraction == .task(0)
         && !departingRows.isEmpty && departingRows.allSatisfy { $0.superview == nil })
+    scrollChecks.append(hoverView.toolTip?.contains("第 3/7 项") == true)
+    scrollChecks.append((hoverView.taskScrollThumb?.minY ?? 0) > (topThumb?.minY ?? 0))
     hoverView.scrollTaskList(by: -rowHeight * 100, at: hoverPoint)
     hoverView.scrollTaskList(by: rowHeight, at: hoverPoint)
     scrollChecks.append(hoverView.taskProgress.items.first == sameStateItems[1])
@@ -2754,8 +2760,10 @@ func runTaskProgressSelfTest() -> Never {
     ))
     hoverView.scrollTaskList(by: -rowHeight, at: hoverPoint)
     scrollChecks.append(hoverView.taskProgress.items == [attentionRunning, attentionFailed])
+    scrollChecks.append(hoverView.taskScrollThumb == nil && hoverView.taskListScrollOffset == 0)
     hoverView.applyTaskProgress(TaskProgressReadResult(allItems: [], snapshot: .idle))
     scrollChecks.append(hoverView.taskProgress == .idle)
+    scrollChecks.append(hoverView.collapsedTaskCount == nil)
     guard scrollChecks.allSatisfy({ $0 }) else {
         fputs("task list scrolling self-test failed: \(scrollChecks.enumerated().filter { !$0.element }.map(\.offset))\n", stderr)
         exit(1)
