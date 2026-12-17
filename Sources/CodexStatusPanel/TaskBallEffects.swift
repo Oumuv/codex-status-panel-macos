@@ -71,7 +71,10 @@ struct TaskBallActivity: Equatable {
     let dominantKind: TaskProgressKind
 
     init(items: [TaskProgressItem], visibleCount: Int) {
-        let logicalItems = TaskProgressSnapshot.uniqueItems(items)
+        self.init(uniqueItems: TaskProgressSnapshot.uniqueItems(items), visibleCount: visibleCount)
+    }
+
+    init(uniqueItems logicalItems: [TaskProgressItem], visibleCount: Int) {
         counts = Dictionary(grouping: logicalItems.filter { $0.kind != .idle },
                             by: \.kind).mapValues(\.count)
         overflowCount = max(0, logicalItems.count - visibleCount)
