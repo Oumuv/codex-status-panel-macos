@@ -50,7 +50,8 @@ final class OrcaExactNavigationFeedback {
              "native_window_metadata_timeout", "window_inventory_changed":
             message = "暂时无法核实 Orca 窗口身份，可能正在恢复窗口。请稍后重试。"
         case "native_window_permission_required":
-            message = "请在系统设置的辅助功能中开启「Codex 状态面板」。"
+            showFeedback(.accessibilityPermission)
+            return
         case "workspace_selector_not_found":
             message = "Orca 无法用此任务的工作区 ID 切换工作区。"
         case "folder_sidebar_row_not_visible":
@@ -115,36 +116,110 @@ final class OrcaExactNavigationFeedback {
     // A short, noninteractive explanation beside the click. Never activate the
     // panel app, enter a modal loop, take keyboard focus or inspect Orca content.
     private func showFeedback(_ message: String) {
+        showFeedback(.navigation(message))
+    }
+
+    private func showFeedback(_ content: OrcaExactNavigationFeedbackView.Content) {
         dismissFeedback()
         let point = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) })
             ?? NSScreen.main else { return }
-        let size = NSSize(width: 310, height: 78)
         let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+        let view = OrcaExactNavigationFeedbackView(content: content, maximumWidth: bounds.width)
+        let size = view.frame.size
         let origin = NSPoint(x: max(bounds.minX, min(point.x - size.width / 2, bounds.maxX - size.width)),
                              y: max(bounds.minY, min(point.y - size.height - 14, bounds.maxY - size.height)))
         let panel = NSPanel(contentRect: NSRect(origin: origin, size: size),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
         panel.level = .floating
         panel.collectionBehavior = [.transient, .fullScreenAuxiliary]
-        let view = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        view.material = .popover
-        view.state = .active
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 10
-        view.layer?.masksToBounds = true
-        let label = NSTextField(wrappingLabelWithString: message)
-        label.font = .systemFont(ofSize: 13)
-        label.frame = NSRect(x: 14, y: 12, width: size.width - 28, height: size.height - 24)
-        view.addSubview(label)
         panel.contentView = view
         feedbackPanel = panel
         panel.orderFrontRegardless()
         let dismissal = DispatchWorkItem { [weak self] in self?.dismissFeedback() }
         feedbackDismissal = dismissal
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: dismissal)
+    }
+}
+
+final class OrcaExactNavigationFeedbackView: NSView {
+    enum Content {
+        case accessibilityPermission
+        case navigation(String)
+    }
+
+    private let badgeRect: NSRect
+    private let accentColor = NSColor(srgbRed: 0.36, green: 0.80, blue: 1, alpha: 1)
+
+    init(content: Content, maximumWidth: CGFloat = 288) {
+        let title: String
+        let message: String
+        let symbol: String
+        switch content {
+        case .accessibilityPermission:
+            title = "需要辅助功能权限"
+            message = "系统设置 → 隐私与安全性 → 辅助功能\n开启「Codex 状态面板」后重试。"
+            symbol = "accessibility"
+        case .navigation(let detail):
+            title = "Orca 会话定位"
+            message = detail
+            symbol = "info.circle"
+        }
+
+        let width = min(288, maximumWidth)
+        let padding: CGFloat = 13
+        let badgeSize: CGFloat = 30
+        let textX = padding + badgeSize + 10
+        let textWidth = width - textX - padding
+        let heading = NSTextField(labelWithString: title)
+        heading.font = .systemFont(ofSize: 13, weight: .semibold)
+        heading.textColor = .white.withAlphaComponent(0.96)
+        let headingHeight = ceil(heading.intrinsicContentSize.height)
+
+        let body = NSTextField(wrappingLabelWithString: message)
+        body.font = .systemFont(ofSize: 12)
+        body.textColor = .white.withAlphaComponent(0.80)
+        let bodyHeight = ceil(body.sizeThatFits(NSSize(width: textWidth, height: .greatestFiniteMagnitude)).height)
+        let lineGap: CGFloat = 4
+        let height = 2 * padding + max(badgeSize, headingHeight + lineGap + bodyHeight)
+        badgeRect = NSRect(x: padding, y: height - padding - badgeSize, width: badgeSize, height: badgeSize)
+
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+
+        heading.frame = NSRect(x: textX, y: height - padding - headingHeight,
+                               width: textWidth, height: headingHeight)
+        body.frame = NSRect(x: textX, y: heading.frame.minY - lineGap - bodyHeight,
+                            width: textWidth, height: bodyHeight)
+        addSubview(heading)
+        addSubview(body)
+
+        let icon = NSImageView(frame: badgeRect.insetBy(dx: 6, dy: 6))
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 16, weight: .medium))
+        icon.contentTintColor = accentColor
+        addSubview(icon)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let card = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
+        NSColor(srgbRed: 0.045, green: 0.06, blue: 0.105, alpha: 0.98).setFill()
+        card.fill()
+        NSColor.white.withAlphaComponent(0.22).setStroke()
+        card.stroke()
+
+        let badge = NSBezierPath(roundedRect: badgeRect, xRadius: 9, yRadius: 9)
+        accentColor.withAlphaComponent(0.14).setFill()
+        badge.fill()
+        accentColor.withAlphaComponent(0.30).setStroke()
+        badge.stroke()
     }
 }

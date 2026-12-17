@@ -114,8 +114,13 @@ if CommandLine.arguments.contains("--print-task-progress") {
 
 if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
     guard CommandLine.arguments.indices.contains(previewFlag + 1) else {
-        fputs("用法：CodexStatusPanel --render-preview <output.png> [--collapsed] [--preview-usage <mode>] [--preview-task <mode>]\n", stderr)
+        fputs("用法：CodexStatusPanel --render-preview <output.png> [--collapsed] [--preview-usage <mode>] [--preview-task <mode>] [--preview-navigation-feedback]\n", stderr)
         exit(1)
+    }
+    let outputPath = CommandLine.arguments[previewFlag + 1]
+    if CommandLine.arguments.contains("--preview-navigation-feedback") {
+        let feedback = OrcaExactNavigationFeedbackView(content: .accessibilityPermission)
+        writePanelPreview(of: feedback, to: outputPath)
     }
     let usageMode: PreviewUsageMode
     if let modeFlag = CommandLine.arguments.firstIndex(
@@ -179,7 +184,7 @@ if let previewFlag = CommandLine.arguments.firstIndex(of: "--render-preview") {
         clickTime = value
     }
     renderPreviewOnce(
-        to: CommandLine.arguments[previewFlag + 1],
+        to: outputPath,
         collapsed: CommandLine.arguments.contains("--collapsed"),
         usageMode: usageMode,
         taskMode: taskMode,

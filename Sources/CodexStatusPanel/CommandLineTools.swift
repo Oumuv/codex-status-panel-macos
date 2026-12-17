@@ -4421,6 +4421,11 @@ func renderPreviewOnce(
         view.updateInteractionHover(at: point, animated: false)
     }
 
+    writePanelPreview(of: view, to: outputPath, scale: scale)
+}
+
+func writePanelPreview(of view: NSView, to outputPath: String, scale: CGFloat = 2) -> Never {
+    let previewSize = view.bounds.size
     guard let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: Int(previewSize.width * scale),
