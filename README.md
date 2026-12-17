@@ -285,6 +285,8 @@ tail -n 50 "$HOME/Library/Logs/Codex 状态面板.log"
 
 ## 源码构建
 
+开发任务在独立工作区提交。先在原始克隆的主工作区切到 `release` 并合入开发分支，再从干净的 `release` 执行构建、含构建的测试、打包和本机重装。预检命令为 `zsh scripts/release-policy.zsh check`。
+
 ```bash
 ./scripts/build.sh
 ```
@@ -364,13 +366,23 @@ idle
 ./.agents/skills/codex-status-panel-macos-package/scripts/package.zsh .
 ```
 
-脚本打印隔离构建目录中的 ZIP 路径。已有调用可继续用 `./scripts/build-release.sh`，产物路径如下。
+兼容入口 `./scripts/build-release.sh` 也使用同一份已提交的快照。两种入口均输出主工作区中的 ZIP 路径。
 
 ```text
 dist/Codex-Status-Panel-macOS-Universal-v<版本>.zip
 ```
 
 release 包包含 Universal App、默认配置、Pi 桥接扩展、安装/检查/卸载脚本、文档和 SHA-256 校验清单。
+
+## 发布验收
+
+在干净的主工作区 `release` 上运行 `zsh scripts/release-policy.zsh enable-hooks`，为当前克隆的所有工作区启用本地 Git 钩子。已有不同内容的同名钩子时会停止。其他克隆需要单独启用。
+
+1. 先完成回归和隐私审计。需要本机重装时，用本工作区打包 Skill 的 `scripts/install.zsh <dist 中的 ZIP>`，核对备份、配置、二进制和预览。
+2. 验收未通过前只保留本地 `release`。用户确认当前版本验收通过后，执行 `zsh scripts/release-policy.zsh accept <完整提交SHA>`。验收记录仅对该提交有效，脚本不会自动推送。
+3. 获得授权后推送 `release`，再从 `release` 执行 `zsh scripts/release-policy.zsh merge-main` 快进合入 `main`。分支分叉时先在 `release` 集成并重新验收。
+
+钩子保护普通 Git 推送和本地 `main` 引用更新。请用 `merge-main` 在切换分支前完成检查，直接运行 Git 合并被拒时可能已有文件进入暂存区。
 
 ## 许可
 

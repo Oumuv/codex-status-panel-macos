@@ -12,14 +12,14 @@ macOS 通过代码签名里的指定要求（Designated Requirement）识别应�
 
 1. 准备证书和对应私钥。已有 Apple 的 `Developer ID Application` 证书时可直接使用。本机验收也可在「钥匙串访问 → 证书助理 → 创建证书」中创建自签名根证书，将证书类型选为「代码签名」，并在本机配置代码签名信任。使用该证书的辅助功能授权是否能跨版本沿用，按下方流程实测。 [Apple TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)
 2. 将证书和私钥存入登录钥匙串，然后用 `security find-identity -v -p codesigning` 确认该身份可用。
-3. 将所选证书指纹单独写入 `signing/local/identity.txt` 一行。配置目录归调用的 Skill 所有。以下命令从存放 Skill 的仓库根目录运行，可将同一签名身份用于其他工作区。
+3. 将所选证书指纹单独写入主工作区 `signing/local/identity.txt` 一行。以下命令在主工作区的干净 `release` 分支运行。
 
 ```zsh
 PANEL_SKILL="$PWD/.agents/skills/codex-status-panel-macos-package"
-"$PANEL_SKILL/scripts/package.zsh" "$TARGET_WORKTREE"
+"$PANEL_SKILL/scripts/package.zsh" .
 ```
 
-将 `TARGET_WORKTREE` 设为目标工作区的路径。环境变量 `CODEX_STATUS_PANEL_SIGNING_IDENTITY` 优先于文件配置。打包缺少签名配置或签名失败时会停止。仅验证 ZIP 构建时可显式设为 `-`，生成的临时签名包可用 `install.zsh <ZIP> --verify-only` 做完整性检查。
+环境变量 `CODEX_STATUS_PANEL_SIGNING_IDENTITY` 优先于文件配置。打包缺少签名配置或签名失败时会停止。临时签名只用于隔离测试。
 
 如已有专用钥匙串，可放在此 Skill 的 `signing/local/signing.keychain-db` 并在构建前解锁。该文件存在时，脚本会将它通过 `--keychain` 交给 `codesign`。
 

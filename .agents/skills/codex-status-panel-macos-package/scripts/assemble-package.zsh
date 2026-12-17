@@ -2,8 +2,13 @@
 set -euo pipefail
 
 TOOLS="${0:A:h}"
+source "${TOOLS:h:h:h:h}/scripts/release-policy.zsh"
+require_release_workspace "${TOOLS:h:h:h:h}"
 ROOT="${1:A}"
+require_release_source "$ROOT"
 DIST="${2:-$ROOT/dist}"
+[[ "$ROOT" != "$RELEASE_ROOT" && ${DIST:A} == "$RELEASE_ROOT/dist" ]] ||
+  release_error '请使用 package.zsh 生成当前 release 的安装包。'
 LABEL="io.github.mayday-materials.codex-status-panel"
 
 VERSION="$(
@@ -39,6 +44,7 @@ done
 /bin/cp "$ROOT/README.md" "$STAGE/README.md"
 /usr/bin/ditto "$ROOT/Research/orca-exact-tab-locator/FolderOpenPlugin" "$STAGE/OrcaFolderOpenPlugin"
 /usr/bin/printf 'Codex Status Panel macOS Universal v%s\n' "$VERSION" > "$STAGE/VERSION.txt"
+print -r -- "$RELEASE_SHA" > "$STAGE/SOURCE-COMMIT.txt"
 /bin/cp "$ROOT/LICENSE" "$ROOT/PRIVACY.md" "$ROOT/ASSET-NOTICE.md" "$STAGE/"
 /bin/cp "$ROOT/package/安装Codex状态面板.command" "$STAGE/安装Codex状态面板.command"
 /bin/cp "$ROOT/package/检查Codex状态面板.command" "$STAGE/检查Codex状态面板.command"
@@ -61,5 +67,7 @@ done
 
 /usr/bin/ditto -c -k --norsrc --keepParent "$STAGE" "$TEMP_OUTPUT/panel.zip"
 "$TOOLS/install.zsh" "$TEMP_OUTPUT/panel.zip" --verify-only >&2
+require_release_workspace "${TOOLS:h:h:h:h}"
+require_release_source "$ROOT"
 /bin/ln "$TEMP_OUTPUT/panel.zip" "$OUT"
 printf '%s\n' "$OUT"

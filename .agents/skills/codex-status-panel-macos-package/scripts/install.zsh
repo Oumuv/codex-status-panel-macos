@@ -10,6 +10,11 @@ if (( $# < 1 || $# > 2 )) || [[ -n "$MODE" && "$MODE" != --verify-only && "$MODE
 fi
 
 ARCHIVE=${1:A}
+if [[ "$MODE" != --verify-only ]]; then
+    source "${0:A:h:h:h:h:h}/scripts/release-policy.zsh"
+    require_release_workspace "${0:A:h:h:h:h:h}"
+    [[ ${ARCHIVE:h} == "$RELEASE_ROOT/dist" ]] || release_error '请使用主工作区 dist 中的安装包。'
+fi
 [[ -f "$ARCHIVE" ]]
 if [[ "$MODE" == --verify-only ]]; then
     RUN_DIR=$(mktemp -d)
@@ -51,6 +56,7 @@ fi
 [[ -s "$DEFAULT_CONFIG" && -x "$INSTALLER" && -x "$UNINSTALLER" && -x "$CHECKER" ]]
 print -r -- "安装包校验通过：$(/usr/bin/lipo -archs "$PACKAGE_APP/$BINARY")"
 [[ "$MODE" != --verify-only ]] || exit 0
+require_release_commit "$PACKAGE/SOURCE-COMMIT.txt"
 
 SIGNATURE=$(/usr/bin/codesign -dv "$PACKAGE_APP" 2>&1)
 if [[ "$SIGNATURE" == *'Signature=adhoc'* ]]; then
@@ -220,6 +226,8 @@ if [[ -d "$BACKUP/$APP_NAME" ]]; then
     /usr/bin/diff -rq "$BACKUP" "$RUN_DIR/verify-backup/backup"
     /bin/rm -rf "$RUN_DIR/verify-backup"
 fi
+require_release_workspace "${0:A:h:h:h:h:h}"
+require_release_commit "$PACKAGE/SOURCE-COMMIT.txt"
 STARTED_INSTALL=true
 "$UNINSTALLER" --preserve-pi </dev/null > "$RUN_DIR/uninstall.log" 2>&1
 [[ ! -e "$APP" && ! -e "$AGENT_DIR/$LABEL.plist" ]]

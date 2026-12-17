@@ -3,13 +3,16 @@ emulate -L zsh
 setopt ERR_EXIT NO_UNSET PIPE_FAIL
 umask 077
 
-if (( $# < 1 || $# > 2 )) || [[ -n "${2:-}" && "$2" != --working-tree ]]; then
-    print -u2 '用法：package.zsh <repo> [--working-tree]'
+if (( $# != 1 )); then
+    print -u2 '用法：package.zsh <主工作区>'
     exit 2
 fi
 
-REPO=$(git -C "$1" rev-parse --show-toplevel)
-REV=$(git -C "$REPO" rev-parse --verify HEAD)
+REPO=${0:A:h:h:h:h:h}
+source "$REPO/scripts/release-policy.zsh"
+require_release_workspace "$REPO"
+[[ ${1:A} == "$REPO" ]] || release_error '目标必须是当前主工作区。'
+REV=$RELEASE_SHA
 git -C "$REPO" cat-file -e "${REV}:package/安装Codex状态面板.command"
 SIGNING_LOCAL=.agents/skills/codex-status-panel-macos-package/signing/local
 if [[ -n "$(git -C "$REPO" ls-tree -r --name-only "$REV" -- "$SIGNING_LOCAL")" || \
@@ -29,13 +32,6 @@ mkdir "$SOURCE"
 print -u2 -r -- "构建记录 $RUN_DIR"
 print -r -- "$REV" > "$RUN_DIR/source-commit.txt"
 git -C "$REPO" archive "$REV" | /usr/bin/tar -xf - -C "$SOURCE"
-if [[ "${2:-}" == --working-tree ]]; then
-    git -C "$REPO" diff --check "$REV"
-    git -C "$REPO" diff --binary --no-ext-diff --no-textconv "$REV" -- > "$RUN_DIR/working-tree.patch"
-    if [[ -s "$RUN_DIR/working-tree.patch" ]]; then
-        GIT_CEILING_DIRECTORIES="$RUN_DIR" git -C "$SOURCE" apply "$RUN_DIR/working-tree.patch"
-    fi
-fi
 
 INFO="$SOURCE/Resources/Info.plist"
 /usr/bin/plutil -lint "$INFO" >&2

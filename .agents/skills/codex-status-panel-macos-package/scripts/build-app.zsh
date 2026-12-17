@@ -2,6 +2,13 @@
 set -euo pipefail
 
 ROOT="${1:A}"
+source "${0:A:h:h:h:h:h}/scripts/release-policy.zsh"
+require_release_workspace "${0:A:h:h:h:h:h}"
+require_release_source "$ROOT"
+if (( $# != 1 )); then
+  [[ $# == 3 && "$2" == --require-signing-identity && ${3:A} == "$RELEASE_ROOT"/dist/.package.*/Codex状态面板-macOS/panel ]] ||
+    release_error '打包构建只允许写入主工作区的临时打包目录。'
+fi
 SIGNING_FILES="${0:A:h:h}/signing/local"
 SIGNING_IDENTITY="${CODEX_STATUS_PANEL_SIGNING_IDENTITY:-}"
 SIGNING_OPTIONS=()
