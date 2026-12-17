@@ -84,7 +84,7 @@ private enum VerificationError: LocalizedError {
 }
 
 private let usage = """
-用法：verify-task-animation-visual.swift \
+用法：verify-visual.swift \
   --asset <05-green.png> \
   --preview <completed-preview.png> \
   [--logical-panel-width 232] \

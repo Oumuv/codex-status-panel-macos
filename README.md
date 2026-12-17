@@ -347,16 +347,21 @@ idle
 
 ## 回归检查
 
-会读写同一个构建 App 的命令应串行执行：
+在开发工作区可以单独跑以下两项。发布策略测试只操作临时 Git 仓库，Pi 桥接测试需要支持 `--experimental-strip-types` 的 Node.js。
 
 ```bash
-./scripts/build.sh
-./build/Codex\ 状态面板.app/Contents/MacOS/CodexStatusPanel --self-test-task-progress
-./build/Codex\ 状态面板.app/Contents/MacOS/CodexStatusPanel --self-test-placement
-/bin/zsh scripts/test-v1.2-menu-controls.sh
-./scripts/test-task-animation-visual.sh
+zsh scripts/tests/test-release.sh
+node --experimental-strip-types --test scripts/tests/test-pi.mjs
+```
+
+完整回归在干净的主工作区 `release` 上串行执行。它会重新构建 App，检查离线配置、面板定位、任务进度、Pi 桥接、动效和滚动等功能。已有构建时，可用 `zsh scripts/tests/test-visual.sh` 单独复查动效与滚动。
+
+```bash
+zsh scripts/tests/test-regression.sh
 ./scripts/privacy-audit.sh
 ```
+
+验证打包清理和安装回滚时，单独在主工作区 `release` 运行 `zsh scripts/tests/test-release.sh --package`。它会在临时仓库构建、打包测试 App，并在临时用户目录模拟安装与恢复。
 
 ## 构建 release
 
@@ -366,7 +371,7 @@ idle
 ./.agents/skills/codex-status-panel-macos-package/scripts/package.zsh .
 ```
 
-兼容入口 `./scripts/build-release.sh` 也使用同一份已提交的快照。两种入口均输出主工作区中的 ZIP 路径。
+`package.zsh` 使用当前已提交的快照，校验通过后输出主工作区中的 ZIP 路径。
 
 ```text
 dist/Codex-Status-Panel-macOS-Universal-v<版本>.zip

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import registerBridge from '../Resources/pi-status-bridge.ts';
+import registerBridge from '../../Resources/pi-status-bridge.ts';
 
 const sessionID = '12345678-1234-4abc-8def-1234567890ab';
 const dispatchID = 'ctx_a1b2';

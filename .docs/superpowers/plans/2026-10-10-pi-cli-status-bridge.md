@@ -86,8 +86,7 @@
 ./scripts/build.sh
 ./build/Codex\ 状态面板.app/Contents/MacOS/CodexStatusPanel --self-test-task-progress
 ./build/Codex\ 状态面板.app/Contents/MacOS/CodexStatusPanel --self-test-placement
-zsh scripts/test-v1.2-menu-controls.sh
-./scripts/test-task-animation-visual.sh
+zsh scripts/tests/test-regression.sh
 ./scripts/privacy-audit.sh
 ```
 
