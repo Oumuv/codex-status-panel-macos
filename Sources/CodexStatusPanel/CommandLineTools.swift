@@ -880,6 +880,8 @@ private func marketDataSelfTestExitCode() -> Int32 {
             let expectedDelay: TimeInterval = offset < 0 ? 1
                 : (period.expectsTrading ? 15 : 60)
             guard stockSessionPeriod(at: date) == period,
+                  period.showsBoard(enabled: true) == (period == .morningTrading || period == .afternoonTrading),
+                  !period.showsBoard(enabled: false),
                   stockRefreshDelay(
                     state: beforePeriod.displayState,
                     at: date,
@@ -899,6 +901,34 @@ private func marketDataSelfTestExitCode() -> Int32 {
           nextStockSessionBoundary(after: weekend) == morning else {
         fputs("market-data-self-test: next trading day failed\n", stderr)
         return 1
+    }
+    guard let beforeHoliday = iso.date(from: "2026-02-13T07:00:00Z"),
+          let holiday = iso.date(from: "2026-02-23T02:00:00Z"),
+          let reopening = iso.date(from: "2026-02-24T01:30:00Z"),
+          let newYear = iso.date(from: "2027-01-01T02:00:00Z"),
+          !stockSessionPeriod(at: weekend).showsBoard(enabled: true),
+          stockSessionPeriod(at: holiday) == .holiday,
+          !stockSessionPeriod(at: newYear).showsBoard(enabled: true),
+          nextStockSessionBoundary(after: beforeHoliday) == reopening,
+          stockSessionPeriod(at: reopening).showsBoard(enabled: true),
+          nextStockSessionBoundary(after: lunch) == afternoon else {
+        fputs("market-data-self-test: closed session visibility failed\n", stderr)
+        return 1
+    }
+    for crypto in [false, true] {
+        for rows in [1, 5] {
+            func size(at date: Date) -> NSSize {
+                panelSizeForTaskRows(rows, showsMarketPrices: crypto,
+                    showsStockPrices: stockSessionPeriod(at: date).showsBoard(enabled: true), stockRowCount: 4)
+            }
+            guard size(at: lunch) == panelSizeForTaskRows(rows, showsMarketPrices: crypto),
+                  size(at: closed) == size(at: lunch), size(at: morning) == size(at: afternoon),
+                  size(at: morning).height - size(at: lunch).height == stockMarketHeaderHeight + 4 * marketPriceRowHeight
+            else {
+                fputs("market-data-self-test: stock board height failed\n", stderr)
+                return 1
+            }
+        }
     }
     var failures = StockActivityTracker()
     for (index, delay) in [5, 15, 30, 60, 60].enumerated() {
@@ -1233,7 +1263,7 @@ private func marketDataSelfTestExitCode() -> Int32 {
         "market-data-self-test: parser=pass; stock-fixtures=pass; "
             + "crypto-fixtures=pass; deadline=pass; config=pass; schedule=pass; "
             + "boundaries=12/12; partial-failure=pass; timestamps=pass; "
-            + "cache=pass; bounds=pass; batch=pass; fallback=pass; retry=pass"
+            + "cache=pass; bounds=pass; batch=pass; fallback=pass; retry=pass; visibility=pass"
     )
     return 0
 }
@@ -4446,21 +4476,24 @@ func renderPreviewOnce(
             fetchedAt: Date()
         ),
     ]
+    let previewPeriod: StockSessionPeriod = CommandLine.arguments.contains("--preview-stock-closed")
+        ? .lunchClosed : .morningTrading
+    let stockVisible = previewPeriod.showsBoard(enabled: true)
     let previewSize = collapsed
         ? collapsedPanelSize
         : panelSizeForTaskRows(
             previewTaskProgress.rowCount,
             showsMarketPrices: true,
-            showsStockPrices: true,
+            showsStockPrices: stockVisible,
             stockRowCount: previewStockConfigurations.count
         )
     let scale: CGFloat = 2
     let view = QuotaPanelView(frame: NSRect(origin: .zero, size: previewSize),
-                             marketPricesEnabled: true, stockPricesEnabled: true)
+                             marketPricesEnabled: true, stockPricesEnabled: stockVisible)
     view.pointerSide = .bottom
     view.isCollapsed = collapsed
     view.showsMarketPrices = true
-    view.showsStockPrices = true
+    view.showsStockPrices = stockVisible
     view.applyTaskProgress(TaskProgressReadResult(
         allItems: previewTaskItems,
         snapshot: previewTaskProgress

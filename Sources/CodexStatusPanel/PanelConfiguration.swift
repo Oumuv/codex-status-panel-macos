@@ -957,7 +957,7 @@ func panelSizeForTaskRows(
 let expandedPanelSize = panelSizeForTaskRows(
     1,
     showsMarketPrices: initialMarketPricesEnabled,
-    showsStockPrices: initialStockPricesEnabled,
+    showsStockPrices: stockSessionPeriod(at: Date()).showsBoard(enabled: initialStockPricesEnabled),
     stockRowCount: enabledStockQuoteConfigurations.count
 )
 let collapsedPanelSize = NSSize(width: 72, height: 48)

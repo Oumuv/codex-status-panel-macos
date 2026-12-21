@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var taskProgressTimer: Timer?
     private var btcRefreshTimer: Timer?
     private var stockRefreshTimer: Timer?
+    private var stockSessionTimer: Timer?
     private var stockCacheWriteTimer: Timer?
     private var followTimer: Timer?
     private var isRefreshing = false
@@ -132,8 +133,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reportPanelConfigWarnings()
         quotaView.quotaSourceName = quotaProvider.sourceDisplayName
         quotaView.showsMarketPrices = showsMarketPrices
-        quotaView.showsStockPrices = showsStockPrices
+        quotaView.showsStockPrices = stockSessionPeriod(at: Date()).showsBoard(enabled: showsStockPrices)
         applyStockConfiguration(loadCache: true)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(stockClockChanged), name: NSWorkspace.didWakeNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(stockClockChanged), name: .NSSystemClockDidChange, object: nil
+        )
         makeStatusItem()
         makePanel()
         writeHealth(status: "started", panelVisible: false, locationSource: nil, force: true)
@@ -155,6 +162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
+        stockSessionTimer?.invalidate()
         quotaView.setTaskAnimationsEnabled(false)
         refreshTimer?.invalidate()
         taskProgressTimer?.invalidate()
@@ -171,8 +181,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshTimer?.invalidate()
         btcRefreshTimer?.invalidate()
         btcRefreshTimer = nil
-        stockRefreshTimer?.invalidate()
-        stockRefreshTimer = nil
         stockCacheWriteTimer?.invalidate()
         stockCacheWriteTimer = nil
 
@@ -198,9 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.refreshETHPrice()
             }
         }
-        if showsStockPrices {
-            refreshStockPrices()
-        }
+        syncStockSession()
         if stockCacheDirty {
             scheduleStockCacheWriteIfNeeded()
         }
@@ -286,7 +292,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let statusSummaryTitle = "状态：\(quotaView.quotaSourceName) \(quotaView.connectionText)"
         let quotaTitle = "\(quotaView.quotaSourceName)：\(quotaView.connectionText) · 额度：\(quotaUpdatedText)"
         let stockTitle: String
-        if showsStockPrices {
+        if showsStockPrices && !quotaView.showsStockPrices {
+            stockTitle = "A股：\(stockMarketState.text) · 自动隐藏"
+        } else if showsStockPrices {
             let updated = lastStockUpdatedAt.map(Self.stockTimeFormatter.string)
                 ?? "--"
             stockTitle = "A股：\(stockMarketState.text) · \(updated)"
@@ -598,24 +606,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ enabled: Bool,
         persistPreference: Bool = true
     ) {
-        if showsStockPrices == enabled {
-            quotaView.showsStockPrices = enabled
-            updateExpandedPanelSize()
-            updateStatusMenu()
-            return
-        }
-
         showsStockPrices = enabled
-        if persistPreference {
-            UserDefaults.standard.set(enabled, forKey: stockPricesPreferenceKey)
+        // 重新加载配置会统一重启定时器。
+        guard persistPreference else { return }
+        UserDefaults.standard.set(enabled, forKey: stockPricesPreferenceKey)
+        syncStockSession()
+    }
+
+    @objc private func stockClockChanged(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.syncStockSession()
         }
-        quotaView.showsStockPrices = enabled
+    }
+
+    private func syncStockSession() {
+        stockSessionTimer?.invalidate()
+        stockSessionTimer = nil
         cancelStockRequests()
         stockRefreshTimer?.invalidate()
         stockRefreshTimer = nil
 
-        if enabled {
+        let now = Date()
+        let period = stockSessionPeriod(at: now)
+        let visible = period.showsBoard(enabled: showsStockPrices)
+        quotaView.showsStockPrices = visible
+        if showsStockPrices {
+            // 网络请求或重试还未结束时，收盘仍须准时隐藏。跨日时同步菜单状态。
+            let midnight = stockMarketCalendar().dateInterval(of: .day, for: now)?.end
+                ?? now.addingTimeInterval(3600)
+            let boundary = min(nextStockSessionBoundary(after: now) ?? midnight, midnight)
+            let timer = Timer(fire: boundary, interval: 0, repeats: false) { [weak self] _ in
+                self?.syncStockSession()
+            }
+            stockSessionTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        if visible {
+            stockCachedSecIDs.formUnion(stockQuotesBySecID.keys)
+            stockMarketState = .verifying
             refreshStockPrices()
+        } else if showsStockPrices {
+            stockMarketState = period.displayState
+            updateStockPresentations()
         }
 
         updateExpandedPanelSize()
@@ -623,7 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             followPet()
         }
         writeHealth(
-            status: enabled ? "stock-prices-shown" : "stock-prices-hidden",
+            status: visible ? "stock-prices-shown" : "stock-prices-hidden",
             panelVisible: panel.isVisible,
             locationSource: lastLocationSource,
             force: true
@@ -635,7 +667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let nextSize = panelSizeForTaskRows(
             quotaView.taskProgress.rowCount,
             showsMarketPrices: showsMarketPrices,
-            showsStockPrices: showsStockPrices,
+            showsStockPrices: quotaView.showsStockPrices,
             stockRowCount: enabledStockQuoteConfigurations.count
         )
         guard nextSize != currentExpandedPanelSize else { return }
@@ -968,7 +1000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let nextSize = panelSizeForTaskRows(
                     result.snapshot.rowCount,
                     showsMarketPrices: self.showsMarketPrices,
-                    showsStockPrices: self.showsStockPrices,
+                    showsStockPrices: self.quotaView.showsStockPrices,
                     stockRowCount: enabledStockQuoteConfigurations.count
                 )
                 guard nextSize != self.currentExpandedPanelSize else {
@@ -1115,7 +1147,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshStockPrices() {
-        guard showsStockPrices, stockRequest == nil else { return }
+        guard quotaView.showsStockPrices, stockRequest == nil else { return }
+        guard stockSessionPeriod(at: Date()).expectsTrading else {
+            syncStockSession()
+            return
+        }
         let configurations = enabledStockQuoteConfigurations
         guard !configurations.isEmpty else {
             stockMarketState = .unconfigured
@@ -1124,11 +1160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let period = stockSessionPeriod(at: Date())
-        if !period.expectsTrading {
-            stockMarketState = period.displayState
-        } else if stockActivityTracker.consecutiveFailures == 0,
-                  stockMarketState != .trading && stockMarketState != .stale {
+        if stockActivityTracker.consecutiveFailures == 0,
+           stockMarketState != .trading && stockMarketState != .stale {
             stockMarketState = .verifying
         }
         updateStockPresentations()
@@ -1183,7 +1216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func scheduleNextStockRefresh() {
         stockRefreshTimer?.invalidate()
         stockRefreshTimer = nil
-        guard showsStockPrices,
+        guard quotaView.showsStockPrices,
               !enabledStockQuoteConfigurations.isEmpty
         else { return }
 

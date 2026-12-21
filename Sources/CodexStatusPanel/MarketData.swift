@@ -67,6 +67,7 @@ enum StockMarketDisplayState: String, Equatable {
     case lunchClosed
     case closed
     case weekend
+    case holiday
     case stale
     case retrying
     case offline
@@ -81,7 +82,7 @@ enum StockMarketDisplayState: String, Equatable {
         case .preOpen: return "未开盘"
         case .lunchClosed: return "午间休市"
         case .closed: return "已收盘"
-        case .weekend: return "休市"
+        case .weekend, .holiday: return "休市"
         case .stale: return "未更新"
         case .retrying: return "重试中"
         case .offline: return "离线"
@@ -96,7 +97,7 @@ enum StockMarketDisplayState: String, Equatable {
         case .verifying: return "ellipsis.circle"
         case .trading: return "play.circle.fill"
         case .preOpen: return "clock.fill"
-        case .lunchClosed, .closed, .weekend:
+        case .lunchClosed, .closed, .weekend, .holiday:
             return "pause.circle.fill"
         case .stale: return "exclamationmark.triangle.fill"
         case .offline: return "wifi.slash"
@@ -115,9 +116,14 @@ enum StockSessionPeriod: Equatable {
     case afternoonTrading
     case closed
     case weekend
+    case holiday
 
     var expectsTrading: Bool {
         self == .morningTrading || self == .afternoonTrading
+    }
+
+    func showsBoard(enabled: Bool) -> Bool {
+        enabled && expectsTrading
     }
 
     var displayState: StockMarketDisplayState {
@@ -127,6 +133,7 @@ enum StockSessionPeriod: Equatable {
         case .lunchClosed: return .lunchClosed
         case .closed: return .closed
         case .weekend: return .weekend
+        case .holiday: return .holiday
         }
     }
 }
@@ -195,12 +202,23 @@ func stockMarketCalendar() -> Calendar {
     return calendar
 }
 
+// 交易所年度休市安排，按上海日期记录。调休周末仍然休市。
+// 2026 上交所年度休市表，2027 参考中金所 2026-12-18 休市通知。
+private let stockHolidays: [Int: [ClosedRange<Int>]] = [
+    2026: [101...103, 215...223, 404...406, 501...505, 619...621, 925...927, 1001...1007],
+    2027: [101...103, 205...213, 403...405, 501...505, 609...609, 915...915, 1001...1007],
+]
+
 func stockSessionPeriod(
     at date: Date,
     calendar: Calendar = stockMarketCalendar()
 ) -> StockSessionPeriod {
     let weekday = calendar.component(.weekday, from: date)
     if weekday == 1 || weekday == 7 { return .weekend }
+    let day = calendar.component(.month, from: date) * 100 + calendar.component(.day, from: date)
+    if stockHolidays[calendar.component(.year, from: date)]?.contains(where: { $0.contains(day) }) == true {
+        return .holiday
+    }
 
     let minute = calendar.component(.hour, from: date) * 60
         + calendar.component(.minute, from: date)
@@ -218,12 +236,12 @@ func nextStockSessionBoundary(
     calendar: Calendar = stockMarketCalendar()
 ) -> Date? {
     let boundaryMinutes = [570, 690, 780, 900]
-    for dayOffset in 0...7 {
+    for dayOffset in 0...14 {
         guard let day = calendar.date(byAdding: .day, value: dayOffset, to: date) else {
             continue
         }
-        let weekday = calendar.component(.weekday, from: day)
-        guard weekday != 1 && weekday != 7 else { continue }
+        let period = stockSessionPeriod(at: day, calendar: calendar)
+        guard period != .weekend && period != .holiday else { continue }
         for minute in boundaryMinutes {
             guard let candidate = calendar.date(
                 bySettingHour: minute / 60,
