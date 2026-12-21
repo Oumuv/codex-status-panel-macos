@@ -82,6 +82,12 @@ func printStockQuoteOnce(secid: String) -> Never {
 }
 
 func printPanelConfiguration() -> Never {
+    // 配置诊断展示启用项的完整尺寸，保持离线结果与运行时段无关。
+    let configuredSize = panelSizeForTaskRows(
+        1, showsMarketPrices: initialMarketPricesEnabled,
+        showsStockPrices: initialStockPricesEnabled,
+        stockRowCount: enabledStockQuoteConfigurations.count
+    )
     let usageSummary = usageProviderDiagnosticSummary(
         panelConfig.usageProvider
     )
@@ -99,8 +105,8 @@ func printPanelConfiguration() -> Never {
             + "usageProviderConfigured=\(usageSummary.isConfigured) "
             + "codexConnection=\(panelConfig.widgets.codexConnection) "
             + "followStatus=\(panelConfig.widgets.followStatus) "
-            + "width=\(Int(expandedPanelSize.width)) "
-            + "height=\(Int(expandedPanelSize.height)) "
+            + "width=\(Int(configuredSize.width)) "
+            + "height=\(Int(configuredSize.height)) "
             + "gap=\(String(format: "%.1f", panelPetGap))"
     )
     exit(0)
