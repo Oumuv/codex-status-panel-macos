@@ -2779,7 +2779,7 @@ final class QuotaPanelView: NSView {
         }
         let stockTop = taskListViewport(in: body).maxY + (showsMarketPrices ? 2 * marketPriceRowHeight : 0)
         if showsStockPrices && body.contains(point) && point.y >= stockTop {
-            return "A 股数据来源：东方财富。行情可能延迟，数据不构成投资建议。"
+            return "东方财富提供行情，腾讯补查缺失报价。灰色时间或日期表示上次获取时间。行情可能延迟，数据不构成投资建议。"
         }
         return nil
     }
@@ -3573,8 +3573,11 @@ final class QuotaPanelView: NSView {
         separator.lineWidth = 0.75
         separator.stroke()
 
+        // 旧缓存没有来源字段，均来自东方财富。
+        let sources = Set(stockQuotePresentations.compactMap(\.quote).map { $0.source ?? .eastMoney })
+        let provider = sources.count > 1 ? "东财＋腾讯" : (sources.contains(.tencent) ? "腾讯行情" : "东方财富")
         drawText(
-            "A股 · 东方财富",
+            "A股 · \(provider)",
             in: NSRect(x: contentX, y: y + 1, width: 90, height: 14),
             font: .systemFont(ofSize: 8.8, weight: .semibold),
             color: NSColor.white.withAlphaComponent(0.70)
@@ -3664,8 +3667,8 @@ final class QuotaPanelView: NSView {
                     .withAlphaComponent(alpha),
                 alignment: .right
             )
-            let detail = presentation.isOffline
-                ? "离线"
+            let detail = presentation.isOffline || presentation.isCached
+                ? stockQuoteTime(quote.fetchedAt)
                 : String(format: "%+.2f%%", quote.changePercent)
             drawText(
                 detail,
@@ -3676,7 +3679,7 @@ final class QuotaPanelView: NSView {
                     height: 14
                 ),
                 font: .monospacedDigitSystemFont(ofSize: 8.4, weight: .semibold),
-                color: presentation.isOffline
+                color: presentation.isOffline || presentation.isCached
                     ? NSColor.white.withAlphaComponent(0.48)
                     : marketPriceColor(direction: presentation.direction)
                         .withAlphaComponent(alpha),
@@ -3691,7 +3694,7 @@ final class QuotaPanelView: NSView {
                 alignment: .right
             )
             drawText(
-                presentation.isOffline ? "离线" : "读取中",
+                presentation.isOffline ? (stockMarketState == .offline ? "离线" : "待更新") : "读取中",
                 in: NSRect(
                     x: detailX,
                     y: y + 1,
@@ -3754,7 +3757,7 @@ final class QuotaPanelView: NSView {
         switch state {
         case .trading:
             return NSColor(calibratedRed: 0.20, green: 0.72, blue: 1, alpha: 1)
-        case .stale:
+        case .stale, .retrying:
             return NSColor(calibratedRed: 1, green: 0.72, blue: 0.20, alpha: 1)
         case .offline:
             return NSColor(calibratedRed: 1, green: 0.55, blue: 0.33, alpha: 1)

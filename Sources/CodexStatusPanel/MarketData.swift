@@ -1,6 +1,12 @@
-// 行情数据模型、东方财富客户端、交易时段判断和固定快照缓存。
+// 行情数据模型、批量报价、交易时段判断和固定快照缓存。
 
 import Foundation
+import CoreFoundation
+
+enum StockQuoteSource: String, Codable {
+    case eastMoney
+    case tencent
+}
 
 struct StockQuote: Codable, Equatable {
     let secid: String
@@ -12,6 +18,7 @@ struct StockQuote: Codable, Equatable {
     let volume: Double?
     let amount: Double?
     let fetchedAt: Date
+    var source: StockQuoteSource?
 
     var activitySignature: String {
         let components: [String] = [
@@ -61,6 +68,7 @@ enum StockMarketDisplayState: String, Equatable {
     case closed
     case weekend
     case stale
+    case retrying
     case offline
 
     var text: String {
@@ -75,6 +83,7 @@ enum StockMarketDisplayState: String, Equatable {
         case .closed: return "已收盘"
         case .weekend: return "休市"
         case .stale: return "未更新"
+        case .retrying: return "重试中"
         case .offline: return "离线"
         }
     }
@@ -82,7 +91,7 @@ enum StockMarketDisplayState: String, Equatable {
     var symbolName: String {
         switch self {
         case .unconfigured: return "slider.horizontal.3"
-        case .loading: return "arrow.clockwise"
+        case .loading, .retrying: return "arrow.clockwise"
         case .cached: return "clock.fill"
         case .verifying: return "ellipsis.circle"
         case .trading: return "play.circle.fill"
@@ -91,15 +100,6 @@ enum StockMarketDisplayState: String, Equatable {
             return "pause.circle.fill"
         case .stale: return "exclamationmark.triangle.fill"
         case .offline: return "wifi.slash"
-        }
-    }
-
-    var usesClosedRefreshInterval: Bool {
-        switch self {
-        case .unconfigured, .preOpen, .lunchClosed, .closed, .weekend, .stale, .offline:
-            return true
-        case .loading, .cached, .verifying, .trading:
-            return false
         }
     }
 
@@ -132,12 +132,23 @@ enum StockSessionPeriod: Equatable {
 }
 
 struct StockActivityTracker {
+    private(set) var consecutiveFailures = 0
+
+    mutating func recordRefresh(succeeded: Bool) {
+        // 断线期间没有观测值，不能计入行情连续不变的时长。
+        if succeeded && consecutiveFailures > 0 {
+            reset(signature: lastSignature)
+        }
+        consecutiveFailures = succeeded ? 0 : min(consecutiveFailures + 1, 4)
+    }
+
     private(set) var lastSignature: String?
     private(set) var unchangedCount = 0
     private(set) var unchangedSince: Date?
     private(set) var hasObservedActivity = false
 
     mutating func reset(signature: String?) {
+        consecutiveFailures = 0
         lastSignature = signature
         unchangedCount = 0
         unchangedSince = nil
@@ -166,6 +177,15 @@ struct StockActivityTracker {
         unchangedSince = nil
         return hasObservedActivity ? .trading : .verifying
     }
+}
+
+func stockQuoteTime(_ date: Date) -> String {
+    let calendar = stockMarketCalendar()
+    let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+    if calendar.isDateInToday(date) {
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+    return String(format: "%02d-%02d", parts.month ?? 0, parts.day ?? 0)
 }
 
 func stockMarketCalendar() -> Calendar {
@@ -217,42 +237,6 @@ func nextStockSessionBoundary(
     return nil
 }
 
-private struct FlexibleMarketNumber: Decodable {
-    let value: Double?
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            value = nil
-        } else if let number = try? container.decode(Double.self) {
-            value = number.isFinite ? number : nil
-        } else if let text = try? container.decode(String.self),
-                  text != "-",
-                  let number = Double(text),
-                  number.isFinite
-        {
-            value = number
-        } else {
-            value = nil
-        }
-    }
-}
-
-private struct EastMoneyQuoteResponse: Decodable {
-    struct Payload: Decodable {
-        let f43: FlexibleMarketNumber
-        let f47: FlexibleMarketNumber
-        let f48: FlexibleMarketNumber
-        let f57: String
-        let f58: String
-        let f169: FlexibleMarketNumber
-        let f170: FlexibleMarketNumber
-    }
-
-    let rc: Int
-    let data: Payload?
-}
-
 enum EastMoneyMarketClientError: LocalizedError, Equatable {
     case invalidSecID(String)
     case invalidURL(String)
@@ -292,6 +276,7 @@ final class EastMoneyMarketClient {
     static let maximumResponseBytes = 64 * 1024
 
     private let loader: HTTPDataLoading
+    private let fallbackLoader: HTTPDataLoading
     private let totalTimeout: TimeInterval
     private let scheduleTimeout: (TimeInterval, @escaping () -> Void) -> Void
 
@@ -304,6 +289,9 @@ final class EastMoneyMarketClient {
             ],
             maximumRedirects: 2
         ),
+        fallbackLoader: HTTPDataLoading = BoundedURLSessionDataLoader(
+            maximumResponseBytes: EastMoneyMarketClient.maximumResponseBytes
+        ),
         totalTimeout: TimeInterval = 8,
         scheduleTimeout: @escaping (TimeInterval, @escaping () -> Void) -> Void = {
             delay, action in
@@ -314,6 +302,7 @@ final class EastMoneyMarketClient {
         }
     ) {
         self.loader = loader
+        self.fallbackLoader = fallbackLoader
         self.totalTimeout = max(0.001, totalTimeout)
         self.scheduleTimeout = scheduleTimeout
     }
@@ -323,16 +312,32 @@ final class EastMoneyMarketClient {
         secid: String,
         completion: @escaping (Result<StockQuote, Error>) -> Void
     ) -> HTTPDataTasking? {
+        fetchBatch(secids: [secid], source: .eastMoney) { result in
+            completion(result.flatMap { quotes in
+                guard let quote = quotes[secid] else {
+                    return .failure(EastMoneyMarketClientError.invalidQuote(secid))
+                }
+                return .success(quote)
+            })
+        }
+    }
+
+    func fetchBatch(
+        secids: [String], source: StockQuoteSource,
+        completion: @escaping (Result<[String: StockQuote], Error>) -> Void
+    ) -> HTTPDataTasking? {
+        let secid = secids.count == 1 ? secids[0] : source.rawValue
         let request: URLRequest
         do {
-            request = try Self.request(secid: secid)
+            request = try Self.request(secids: secids, source: source)
         } catch {
             completion(.failure(error))
             return nil
         }
 
         let completionGate = HTTPCompletionGate()
-        let task = loader.loadData(with: request) { data, response, error in
+        let transport = source == .eastMoney ? loader : fallbackLoader
+        let task = transport.loadData(with: request) { data, response, error in
             guard completionGate.claim() else { return }
             if let error {
                 let mapped: Error = error is HTTPDataLoaderError
@@ -359,7 +364,7 @@ final class EastMoneyMarketClient {
                 ))
                 return
             }
-            completion(Self.decodeQuote(data: data, secid: secid))
+            completion(Self.decodeBatch(data: data, secids: secids, source: source))
         }
         scheduleTimeout(totalTimeout) {
             guard completionGate.claim() else { return }
@@ -369,84 +374,170 @@ final class EastMoneyMarketClient {
         return task
     }
 
-    static func request(secid: String) throws -> URLRequest {
-        guard isValidStockSecID(secid) else {
-            throw EastMoneyMarketClientError.invalidSecID(secid)
+    static func request(secids: [String], source: StockQuoteSource) throws -> URLRequest {
+        guard (1...maximumVisibleStockRows).contains(secids.count),
+              secids.allSatisfy(isValidStockSecID) else {
+            throw EastMoneyMarketClientError.invalidSecID("A股")
         }
         var components = URLComponents()
         components.scheme = "https"
-        components.host = "push2.eastmoney.com"
-        components.path = "/api/qt/stock/get"
-        components.queryItems = [
-            URLQueryItem(name: "secid", value: secid),
-            URLQueryItem(name: "fltt", value: "2"),
-            URLQueryItem(name: "invt", value: "2"),
-            URLQueryItem(
-                name: "fields",
-                value: "f43,f47,f48,f57,f58,f169,f170"
-            ),
-        ]
+        switch source {
+        case .eastMoney:
+            components.host = "push2.eastmoney.com"
+            components.path = "/api/qt/ulist.np/get"
+            components.queryItems = [
+                URLQueryItem(name: "secids", value: secids.joined(separator: ",")),
+                URLQueryItem(name: "fltt", value: "2"),
+                URLQueryItem(name: "invt", value: "2"),
+                URLQueryItem(name: "fields", value: "f2,f3,f4,f5,f6,f12,f13,f14"),
+            ]
+        case .tencent:
+            components.host = "qt.gtimg.cn"
+            components.path = "/q=" + secids.map(tencentSymbol).joined(separator: ",")
+        }
         guard let url = components.url else {
-            throw EastMoneyMarketClientError.invalidURL(secid)
+            throw EastMoneyMarketClientError.invalidURL(source.rawValue)
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue(
-            "application/json,text/plain,*/*",
-            forHTTPHeaderField: "Accept"
-        )
+        request.setValue("application/json,text/plain,*/*", forHTTPHeaderField: "Accept")
         return request
     }
 
+    private static func tencentSymbol(_ secid: String) -> String {
+        (secid.hasPrefix("1.") ? "sh" : "sz") + secid.suffix(6)
+    }
+
     static func decodeQuote(
-        data: Data,
-        secid: String,
-        fetchedAt: Date = Date()
+        data: Data, secid: String, fetchedAt: Date = Date()
     ) -> Result<StockQuote, Error> {
+        decodeBatch(data: data, secids: [secid], source: .eastMoney, fetchedAt: fetchedAt)
+            .flatMap { quotes in
+                guard let quote = quotes[secid] else {
+                    return .failure(EastMoneyMarketClientError.invalidQuote(secid))
+                }
+                return .success(quote)
+            }
+    }
+
+    static func decodeBatch(
+        data: Data, secids: [String], source: StockQuoteSource, fetchedAt: Date = Date()
+    ) -> Result<[String: StockQuote], Error> {
+        let label = secids.count == 1 ? secids[0] : source.rawValue
         guard data.count <= maximumResponseBytes else {
-            return .failure(
-                EastMoneyMarketClientError.responseTooLarge(secid)
+            return .failure(EastMoneyMarketClientError.responseTooLarge(label))
+        }
+        if source == .tencent {
+            let quotes = decodeTencent(data: data, secids: secids, fetchedAt: fetchedAt)
+            return quotes.isEmpty ? .failure(EastMoneyMarketClientError.invalidQuote(label)) : .success(quotes)
+        }
+        guard let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rc = response["rc"] as? Int, number(response["rc"]) != nil else {
+            return .failure(EastMoneyMarketClientError.invalidResponse(label))
+        }
+        guard rc == 0 else { return .failure(EastMoneyMarketClientError.api(label, rc)) }
+        guard let payload = response["data"] as? [String: Any] else {
+            return .failure(EastMoneyMarketClientError.missingData(label))
+        }
+        // diff 可能是数组，也可能是按序号索引的对象。逐行解析，坏行单独补查。
+        let rows = payload["diff"] as? [Any]
+            ?? (payload["diff"] as? [String: Any]).map { Array($0.values) } ?? []
+        var quotes: [String: StockQuote] = [:]
+        for case let row as [String: Any] in rows {
+            guard let code = row["f12"] as? String,
+                  let market = number(row["f13"]), market == 0 || market == 1,
+                  let name = row["f14"] as? String, !name.isEmpty,
+                  let latest = number(row["f2"]), latest > 0,
+                  let percent = number(row["f3"]), let change = number(row["f4"]) else { continue }
+            let id = "\(Int(market)).\(code)"
+            guard secids.contains(id), isValidStockSecID(id) else { continue }
+            quotes[id] = StockQuote(
+                secid: id, code: code, name: String(name.prefix(32)), latest: latest,
+                change: change, changePercent: percent, volume: number(row["f5"]),
+                amount: number(row["f6"]), fetchedAt: fetchedAt, source: .eastMoney
             )
         }
-        let response: EastMoneyQuoteResponse
-        do {
-            response = try JSONDecoder().decode(
-                EastMoneyQuoteResponse.self,
-                from: data
-            )
-        } catch {
-            return .failure(EastMoneyMarketClientError.invalidResponse(secid))
+        return quotes.isEmpty ? .failure(EastMoneyMarketClientError.invalidQuote(label)) : .success(quotes)
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite {
+            return n.doubleValue
         }
-        guard response.rc == 0 else {
-            return .failure(
-                EastMoneyMarketClientError.api(secid, response.rc)
-            )
-        }
-        guard let payload = response.data else {
-            return .failure(EastMoneyMarketClientError.missingData(secid))
-        }
-        guard let latest = payload.f43.value,
-              latest > 0,
-              let change = payload.f169.value,
-              let changePercent = payload.f170.value,
-              isValidStockSecID(secid),
-              payload.f57 == String(secid.suffix(6)),
-              !payload.f58.isEmpty
-        else {
-            return .failure(EastMoneyMarketClientError.invalidQuote(secid))
-        }
-        return .success(StockQuote(
-            secid: secid,
-            code: payload.f57,
-            name: String(payload.f58.prefix(32)),
-            latest: latest,
-            change: change,
-            changePercent: changePercent,
-            volume: payload.f47.value,
-            amount: payload.f48.value,
-            fetchedAt: fetchedAt
+        guard let text = value as? String, let n = Double(text), n.isFinite else { return nil }
+        return n
+    }
+
+    private static func decodeTencent(
+        data: Data, secids: [String], fetchedAt: Date
+    ) -> [String: StockQuote] {
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
         ))
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: gb18030)
+        else { return [:] }
+        var quotes: [String: StockQuote] = [:]
+        for line in text.split(separator: ";") {
+            let pair = line.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "=\"")
+            guard pair.count == 2, pair[1].hasSuffix("\""),
+                  let id = secids.first(where: { "v_" + tencentSymbol($0) == pair[0] }) else { continue }
+            let fields = pair[1].dropLast().components(separatedBy: "~")
+            guard fields.count > 32, !fields[1].isEmpty, fields[2] == String(id.suffix(6)),
+                  let latest = number(fields[3]), latest > 0,
+                  let change = number(fields[31]), let percent = number(fields[32]) else { continue }
+            quotes[id] = StockQuote(
+                secid: id, code: fields[2], name: String(fields[1].prefix(32)), latest: latest,
+                change: change, changePercent: percent, volume: number(fields[6]),
+                amount: nil, fetchedAt: fetchedAt, source: .tencent
+            )
+        }
+        return quotes
+    }
+}
+
+// 请求切换和取消都在主队列处理，避免旧配置的回调启动补查。
+final class StockRefreshRequest {
+    private let client: EastMoneyMarketClient
+    private var task: HTTPDataTasking?
+    private var cancelled = false
+
+    init(client: EastMoneyMarketClient) {
+        self.client = client
+    }
+
+    func cancel() {
+        cancelled = true
+        task?.cancel()
+        task = nil
+    }
+
+    func start(secids: [String], completion: @escaping ([String: StockQuote]) -> Void) {
+        load(secids: secids, source: .eastMoney) { [weak self] primary in
+            let missing = secids.filter { primary[$0] == nil }
+            guard !missing.isEmpty else { return completion(primary) }
+            self?.load(secids: missing, source: .tencent) { backup in
+                completion(primary.merging(backup) { current, _ in current })
+            }
+        }
+    }
+
+    private func load(
+        secids: [String], source: StockQuoteSource,
+        completion: @escaping ([String: StockQuote]) -> Void
+    ) {
+        task = client.fetchBatch(secids: secids, source: source) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, !self.cancelled else { return }
+                self.task = nil
+                switch result {
+                case .success(let quotes): completion(quotes)
+                case .failure(let error):
+                    fputs("stock-market: \(source.rawValue) \(error.localizedDescription)\n", stderr)
+                    completion([:])
+                }
+            }
+        }
     }
 }
 

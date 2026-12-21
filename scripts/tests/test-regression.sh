@@ -155,7 +155,7 @@ echo "检查菜单控制自测入口..."
 "$BIN" --self-test-menu-controls | /usr/bin/grep -q 'menu-controls-self-test: passed'
 echo "检查行情数据自测入口..."
 "$BIN" --self-test-market-data \
-  | /usr/bin/grep -q 'market-data-self-test:.*stock-fixtures=pass; crypto-fixtures=pass; deadline=pass;.*boundaries=12/12; partial-failure=pass; timestamps=pass;.*bounds=pass'
+  | /usr/bin/grep -q 'market-data-self-test:.*stock-fixtures=pass; crypto-fixtures=pass; deadline=pass;.*boundaries=12/12; partial-failure=pass; timestamps=pass;.*bounds=pass; batch=pass; fallback=pass; retry=pass'
 echo "检查任务进度自测入口..."
 "$BIN" --self-test-task-progress \
   | /usr/bin/grep -q 'task-progress-self-test:.*incremental=19/19;.*pi=10/10;.*navigation=28/28;.*icons=4/4'

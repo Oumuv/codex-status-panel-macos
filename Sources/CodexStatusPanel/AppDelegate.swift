@@ -88,16 +88,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isRefreshingTaskProgress = false
     private var isRefreshingBTCPrice = false
     private var isRefreshingETHPrice = false
-    private var isRefreshingStockPrices = false
+    private var stockRequest: StockRefreshRequest?
     private var showsMarketPrices = initialMarketPricesEnabled
     private var showsStockPrices = initialStockPricesEnabled
     private var lastBTCPrice: Double?
     private var lastETHPrice: Double?
-    private var stockRefreshGeneration = 0
-    private var pendingStockRequestCount = 0
-    private var stockBatchSuccessCount = 0
-    private var stockBatchHadMarketChange = false
-    private var stockRequestTasks: [HTTPDataTasking] = []
     private var stockQuotesBySecID: [String: StockQuote] = [:]
     private var stockCachedSecIDs = Set<String>()
     private var stockOfflineSecIDs = Set<String>()
@@ -615,9 +610,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.set(enabled, forKey: stockPricesPreferenceKey)
         }
         quotaView.showsStockPrices = enabled
-        stockRefreshGeneration += 1
-        isRefreshingStockPrices = false
-        pendingStockRequestCount = 0
         cancelStockRequests()
         stockRefreshTimer?.invalidate()
         stockRefreshTimer = nil
@@ -679,10 +671,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let reloadedConfig = try reloadPanelConfig()
             quotaRefreshGeneration += 1
-            stockRefreshGeneration += 1
             isRefreshing = false
-            isRefreshingStockPrices = false
-            pendingStockRequestCount = 0
             cancelStockRequests()
             quotaProvider = makeQuotaUsageProvider(
                 configuration: reloadedConfig.usageProvider
@@ -1122,13 +1111,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
         }
         quotaView.stockMarketState = stockMarketState
-        quotaView.stockUpdatedText = lastStockUpdatedAt.map(
-            Self.stockShortTimeFormatter.string
-        ) ?? "--"
+        quotaView.stockUpdatedText = lastStockUpdatedAt.map(stockQuoteTime) ?? "--"
     }
 
     private func refreshStockPrices() {
-        guard showsStockPrices, !isRefreshingStockPrices else { return }
+        guard showsStockPrices, stockRequest == nil else { return }
         let configurations = enabledStockQuoteConfigurations
         guard !configurations.isEmpty else {
             stockMarketState = .unconfigured
@@ -1137,69 +1124,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        isRefreshingStockPrices = true
-        let generation = stockRefreshGeneration
         let period = stockSessionPeriod(at: Date())
         if !period.expectsTrading {
             stockMarketState = period.displayState
-        } else if stockMarketState != .trading && stockMarketState != .stale {
+        } else if stockActivityTracker.consecutiveFailures == 0,
+                  stockMarketState != .trading && stockMarketState != .stale {
             stockMarketState = .verifying
         }
-        pendingStockRequestCount = configurations.count
-        stockBatchSuccessCount = 0
-        stockBatchHadMarketChange = false
         updateStockPresentations()
 
-        for configuration in configurations {
-            let task = stockMarketClient.fetch(secid: configuration.secid) {
-                [weak self] result in
-                DispatchQueue.main.async {
-                    guard let self,
-                          self.stockRefreshGeneration == generation,
-                          self.showsStockPrices
-                    else { return }
-
-                    self.pendingStockRequestCount -= 1
-                    switch result {
-                    case .success(let quote):
-                        self.stockBatchSuccessCount += 1
-                        if let previous = self.stockQuotesBySecID[quote.secid] {
-                            if !quote.hasSameMarketValues(as: previous) {
-                                self.stockBatchHadMarketChange = true
-                            }
-                        } else {
-                            self.stockBatchHadMarketChange = true
-                        }
-                        self.stockQuotesBySecID[quote.secid] = quote
-                        self.stockCachedSecIDs.remove(quote.secid)
-                        self.stockOfflineSecIDs.remove(quote.secid)
-                    case .failure(let error):
-                        self.stockOfflineSecIDs.insert(configuration.secid)
-                        fputs(
-                            "stock-market: \(error.localizedDescription)\n",
-                            stderr
-                        )
-                    }
-
-                    if self.pendingStockRequestCount == 0 {
-                        self.finishStockRefresh()
-                    } else {
-                        self.updateStockPresentations()
-                    }
-                }
+        let request = StockRefreshRequest(client: stockMarketClient)
+        stockRequest = request
+        let ids = configurations.map(\.secid)
+        request.start(secids: ids) { [weak self] quotes in
+            guard let self else { return }
+            self.stockRequest = nil
+            self.stockOfflineSecIDs = Set(ids).subtracting(quotes.keys)
+            let changed = quotes.contains { id, quote in
+                self.stockQuotesBySecID[id]?.hasSameMarketValues(as: quote) != true
             }
-            if let task {
-                stockRequestTasks.append(task)
-            }
+            self.stockQuotesBySecID.merge(quotes) { _, new in new }
+            self.stockCachedSecIDs.subtract(quotes.keys)
+            self.finishStockRefresh(successCount: quotes.count, changed: changed)
         }
     }
 
-    private func finishStockRefresh() {
-        isRefreshingStockPrices = false
-        stockRequestTasks.removeAll()
+    private func finishStockRefresh(successCount: Int, changed: Bool) {
         let now = Date()
         stockMarketState = stockMarketStateAfterRefresh(
-            successCount: stockBatchSuccessCount,
+            successCount: successCount,
             signature: stockActivitySignature(
                 configurations: enabledStockQuoteConfigurations,
                 quotesBySecID: stockQuotesBySecID
@@ -1208,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tracker: &stockActivityTracker
         )
 
-        if stockBatchHadMarketChange {
+        if changed {
             markStockCacheDirty()
         }
         updateStockPresentations()
@@ -1222,8 +1175,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func cancelStockRequests() {
-        stockRequestTasks.forEach { $0.cancel() }
-        stockRequestTasks.removeAll()
+        stockRequest?.cancel()
+        stockRequest = nil
+        stockActivityTracker.reset(signature: stockActivityTracker.lastSignature)
     }
 
     private func scheduleNextStockRefresh() {
@@ -1237,6 +1191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let interval = stockRefreshDelay(
             state: stockMarketState,
             at: now,
+            consecutiveFailures: stockActivityTracker.consecutiveFailures,
             activeInterval: stockRefreshInterval,
             closedInterval: stockClosedRefreshInterval
         )
@@ -1323,15 +1278,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         formatter.dateFormat = "MM-dd HH:mm"
         return formatter
     }()
-
-    private static let stockShortTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
-
 }
 
 func stockActivitySignature(
@@ -1359,11 +1305,14 @@ func stockMarketStateAfterRefresh(
     at date: Date,
     tracker: inout StockActivityTracker
 ) -> StockMarketDisplayState {
-    guard successCount > 0 else { return .offline }
     let period = stockSessionPeriod(at: date)
     guard period.expectsTrading else {
         tracker.reset(signature: signature ?? tracker.lastSignature)
         return period.displayState
+    }
+    tracker.recordRefresh(succeeded: successCount > 0)
+    guard successCount > 0 else {
+        return tracker.consecutiveFailures >= 3 ? .offline : .retrying
     }
     guard let signature else { return .verifying }
     return tracker.observe(signature: signature, at: date)
@@ -1372,14 +1321,24 @@ func stockMarketStateAfterRefresh(
 func stockRefreshDelay(
     state: StockMarketDisplayState,
     at date: Date,
+    consecutiveFailures: Int = 0,
     activeInterval: TimeInterval,
     closedInterval: TimeInterval
 ) -> TimeInterval {
     let period = stockSessionPeriod(at: date)
-    let usesClosedInterval = !period.expectsTrading
-        || state == .stale || state == .offline || state == .unconfigured
-    var interval = usesClosedInterval
-        ? closedInterval : activeInterval
+    var interval: TimeInterval
+    if !period.expectsTrading || state == .unconfigured || state == .stale {
+        interval = closedInterval
+    } else if state == .retrying || state == .offline {
+        switch consecutiveFailures {
+        case 1: interval = 5
+        case 2: interval = 15
+        case 3: interval = 30
+        default: interval = 60
+        }
+    } else {
+        interval = activeInterval
+    }
     if let boundary = nextStockSessionBoundary(after: date) {
         interval = min(interval, max(1, boundary.timeIntervalSince(date)))
     }

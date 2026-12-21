@@ -14,7 +14,7 @@
 - 默认 Codex 额度由本机 `codex app-server` 提供，只用于面板显示。
 - 配置 Sub2API 后，App 会向用户配置的服务地址请求 `/v1/usage`，并在 `Authorization` 请求头中携带配置的 Bearer API Key。API Key 保存在用户自己的 `panel-config.json` 中；建议仅使用可信 HTTPS 服务。
 - BTC/ETH 行情默认关闭；启用后会请求 Binance 公共行情接口，不需要 API Key。
-- A 股行情默认关闭；启用后会请求东方财富公共行情接口，并在本机缓存最近一次有效行情，不需要 API Key。
+- A 股行情默认关闭。启用后会将已启用的证券代码批量发送至东方财富，未取得有效报价的代码会发送至腾讯行情补查。最近一次有效行情缓存在本机，无需 API Key。
 - Codex 任务状态来自本机 `CODEX_HOME`（默认 `~/.codex`）中的 session 和未读状态文件。
 - macOS 日志位于当前用户的 `~/Library/Logs`。
 - 健康状态文件记录面板版本、PID、运行和连接状态、跟随状态、面板可见性与高度、定位来源与误差、行情开关、A 股市场状态和更新时间；不记录真实额度值、token、API Key、邮箱或会话内容。

@@ -280,21 +280,80 @@ func runMarketDataSelfTest() -> Never {
     exit(marketDataSelfTestExitCode())
 }
 
+private func stockBatchChecks(primaryData: Data) -> Bool {
+    let ids = ["1.000001", "0.399001"]
+    var fields = Array(repeating: "", count: 33)
+    fields[1] = "深证成指"
+    fields[2] = "399001"
+    fields[3] = "10842.18"
+    fields[31] = "-35.20"
+    fields[32] = "-0.32"
+    let payload = "v_sz399001=\"\(fields.joined(separator: "~"))\";"
+    let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+        CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+    ))
+    guard let backupData = payload.data(using: gb) else { return false }
+    let primary = UsageProviderTestLoader(data: primaryData)
+    let backup = UsageProviderTestLoader(data: backupData)
+    let client = EastMoneyMarketClient(loader: primary, fallbackLoader: backup, scheduleTimeout: { _, _ in })
+    func refresh(_ codes: [String]) -> [String: StockQuote]? {
+        let request = StockRefreshRequest(client: client)
+        var result: [String: StockQuote]?
+        request.start(secids: codes) { result = $0 }
+        let deadline = Date().addingTimeInterval(1)
+        withExtendedLifetime(request) {
+            while result == nil && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            }
+        }
+        return result
+    }
+    guard refresh([ids[0]])?.count == 1, backup.capturedRequests.isEmpty,
+          let quotes = refresh(ids), quotes.count == 2,
+          quotes[ids[0]]?.source == .eastMoney, quotes[ids[1]]?.source == .tencent,
+          quotes[ids[1]]?.changePercent == -0.32, quotes[ids[1]]?.name == "深证成指",
+          primary.capturedRequests.count == 2,
+          primary.capturedRequests.last?.url?.query?.contains("secids=1.000001,0.399001") == true,
+          backup.capturedRequests.count == 1,
+          backup.capturedRequests.first?.url?.absoluteString == "https://qt.gtimg.cn/q=sz399001"
+    else { return false }
+    primary.error = URLError(.networkConnectionLost)
+    guard refresh(ids)?.count == 1, backup.capturedRequests.last?.url?.path == "/q=sh000001,sz399001"
+    else { return false }
+    backup.data = Data(payload.replacingOccurrences(of: "sz399001", with: "sh399001").utf8)
+    guard refresh(ids)?.isEmpty == true else { return false }
+    let cancelled = StockRefreshRequest(client: client)
+    var completed = false
+    cancelled.start(secids: ids) { _ in completed = true }
+    cancelled.cancel()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    guard !completed, backup.capturedRequests.count == 3, primary.task.cancellationCount == 1
+    else { return false }
+
+    backup.error = URLError(.timedOut)
+    guard refresh(ids)?.isEmpty == true else { return false }
+    backup.error = nil
+    backup.data = backupData
+    backup.completes = false
+    let inFlight = StockRefreshRequest(client: client)
+    inFlight.start(secids: ids) { _ in completed = true }
+    let deadline = Date().addingTimeInterval(1)
+    while backup.capturedRequests.count < 5 && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+    }
+    inFlight.cancel()
+    backup.complete()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    return !completed && backup.task.cancellationCount == 1
+}
+
 private func marketDataSelfTestExitCode() -> Int32 {
     let fetchedAt = Date(timeIntervalSince1970: 1_774_201_200)
     let quoteData = Data(#"""
-    {
-      "rc": 0,
-      "data": {
-        "f43": 3560.25,
-        "f47": "123456",
-        "f48": "-",
-        "f57": "000001",
-        "f58": "上证指数",
-        "f169": 23.83,
-        "f170": 0.67
-      }
-    }
+    {"rc":0,"data":{"diff":[{
+        "f2":3560.25,"f3":0.67,"f4":23.83,"f5":"123456","f6":"-",
+        "f12":"000001","f13":1,"f14":"上证指数"
+    }]}}
     """#.utf8)
     let quoteResult = EastMoneyMarketClient.decodeQuote(
         data: quoteData,
@@ -314,7 +373,7 @@ private func marketDataSelfTestExitCode() -> Int32 {
     }
 
     let nullData = Data(#"{"rc":0,"data":null}"#.utf8)
-    let invalidQuote = Data(#"{"rc":0,"data":{"f43":"-","f47":"-","f48":"-","f57":"000001","f58":"上证指数","f169":"-","f170":"-"}}"#.utf8)
+    let invalidQuote = Data(#"{"rc":0,"data":{"diff":[{"f2":"-","f12":"000001","f13":1}]}}"#.utf8)
     let oversized = Data(
         repeating: 0,
         count: EastMoneyMarketClient.maximumResponseBytes + 1
@@ -343,13 +402,13 @@ private func marketDataSelfTestExitCode() -> Int32 {
     }
     let requestURL = loader.capturedRequests.first?.url?.absoluteString ?? ""
     var redirectProposal = URLRequest(
-        url: URL(string: "https://push2delay.eastmoney.com/api/qt/stock/get")!
+        url: URL(string: "https://push2delay.eastmoney.com/api/qt/ulist.np/get")!
     )
     redirectProposal.httpMethod = "GET"
     redirectProposal.setValue("secret", forHTTPHeaderField: "Authorization")
     redirectProposal.setValue("session=secret", forHTTPHeaderField: "Cookie")
     let permittedRedirect = permittedHTTPRedirectRequest(
-        from: URL(string: "https://push2.eastmoney.com/api/qt/stock/get"),
+        from: URL(string: "https://push2.eastmoney.com/api/qt/ulist.np/get"),
         to: redirectProposal,
         allowedHosts: [
             "push2.eastmoney.com",
@@ -357,7 +416,7 @@ private func marketDataSelfTestExitCode() -> Int32 {
         ]
     )
     let blockedRedirect = permittedHTTPRedirectRequest(
-        from: URL(string: "https://push2.eastmoney.com/api/qt/stock/get"),
+        from: URL(string: "https://push2.eastmoney.com/api/qt/ulist.np/get"),
         to: URLRequest(url: URL(string: "https://example.com/redirect")!),
         allowedHosts: [
             "push2.eastmoney.com",
@@ -377,9 +436,9 @@ private func marketDataSelfTestExitCode() -> Int32 {
     }
     guard fetchedQuote?.code == "000001",
           fetchedTask === loader.task,
-          requestURL.contains("push2.eastmoney.com/api/qt/stock/get"),
-          requestURL.contains("secid=1.000001"),
-          requestURL.contains("f43"),
+          requestURL.contains("push2.eastmoney.com/api/qt/ulist.np/get"),
+          requestURL.contains("secids=1.000001"),
+          requestURL.contains("f12"),
           permittedRedirect?.url?.host == "push2delay.eastmoney.com",
           permittedRedirect?.value(forHTTPHeaderField: "Authorization") == nil,
           permittedRedirect?.value(forHTTPHeaderField: "Cookie") == nil,
@@ -841,7 +900,38 @@ private func marketDataSelfTestExitCode() -> Int32 {
         fputs("market-data-self-test: next trading day failed\n", stderr)
         return 1
     }
-    for state in [StockMarketDisplayState.stale, .offline, .unconfigured] {
+    var failures = StockActivityTracker()
+    for (index, delay) in [5, 15, 30, 60, 60].enumerated() {
+        let state = stockMarketStateAfterRefresh(
+            successCount: 0, signature: nil, at: tradingDate, tracker: &failures
+        )
+        guard state == (index < 2 ? .retrying : .offline),
+              stockRefreshDelay(state: state, at: tradingDate,
+                                consecutiveFailures: failures.consecutiveFailures,
+                                activeInterval: 30, closedInterval: 300) == Double(delay) else {
+            fputs("market-data-self-test: retry schedule failed\n", stderr)
+            return 1
+        }
+    }
+    guard stockBatchChecks(primaryData: quoteData) else {
+        fputs("market-data-self-test: batch or fallback failed\n", stderr)
+        return 1
+    }
+    guard stockMarketStateAfterRefresh(successCount: 1, signature: "ok", at: tradingDate,
+                                       tracker: &failures) == .verifying,
+          failures.consecutiveFailures == 0,
+          stockMarketStateAfterRefresh(successCount: 0, signature: nil, at: tradingDate,
+                                       tracker: &failures) == .retrying,
+          stockMarketStateAfterRefresh(successCount: 0, signature: nil, at: lunch,
+                                       tracker: &failures) == .lunchClosed,
+          failures.consecutiveFailures == 0,
+          stockRefreshDelay(state: .offline, at: lunch, activeInterval: 30, closedInterval: 300) == 300,
+          stockRefreshDelay(state: .retrying, at: lunch.addingTimeInterval(-2), consecutiveFailures: 1,
+                            activeInterval: 30, closedInterval: 300) == 2 else {
+        fputs("market-data-self-test: recovery failed\n", stderr)
+        return 1
+    }
+    for state in [StockMarketDisplayState.stale, .unconfigured] {
         guard stockRefreshDelay(
             state: state,
             at: tradingDate,
@@ -936,8 +1026,9 @@ private func marketDataSelfTestExitCode() -> Int32 {
         (30, 1, quote.latest + 1, .trading),
         (60, 1, quote.latest + 1, .trading),
         (120, 1, quote.latest + 1, .stale),
-        (150, 0, quote.latest + 1, .offline),
-        (180, 1, quote.latest + 2, .trading),
+        (150, 0, quote.latest + 1, .retrying),
+        (180, 1, quote.latest + 1, .verifying),
+        (210, 1, quote.latest + 2, .trading),
     ]
     for (offset, successCount, latest, expected) in activePartialCases {
         let previousPrice = activeQuotesBySecID[quote.secid]?.latest
@@ -1028,6 +1119,13 @@ private func marketDataSelfTestExitCode() -> Int32 {
     let savedToday = fetchedAt.addingTimeInterval(24 * 60 * 60)
     var firstCacheSize = Int.max
     do {
+        var legacyQuote = quote
+        legacyQuote.source = nil
+        try cache.save(quotes: [legacyQuote], savedAt: fetchedAt)
+        guard cache.load(allowedSecIDs: [quote.secid])?.quotes == [legacyQuote] else {
+            fputs("market-data-self-test: legacy cache failed\n", stderr)
+            return 1
+        }
         try cache.save(quotes: [quote], savedAt: fetchedAt)
         firstCacheSize = (try cacheURL.resourceValues(
             forKeys: [.fileSizeKey]
@@ -1135,7 +1233,7 @@ private func marketDataSelfTestExitCode() -> Int32 {
         "market-data-self-test: parser=pass; stock-fixtures=pass; "
             + "crypto-fixtures=pass; deadline=pass; config=pass; schedule=pass; "
             + "boundaries=12/12; partial-failure=pass; timestamps=pass; "
-            + "cache=pass; bounds=pass"
+            + "cache=pass; bounds=pass; batch=pass; fallback=pass; retry=pass"
     )
     return 0
 }
@@ -4384,6 +4482,7 @@ func renderPreviewOnce(
     view.ethPrice = 3_420.18
     view.ethPriceDirection = -1
     view.ethStatusText = "5秒"
+    let retrying = CommandLine.arguments.contains("--preview-stock-retry")
     view.stockQuotePresentations = zip(
         previewStockConfigurations,
         previewStockQuotes
@@ -4392,11 +4491,11 @@ func renderPreviewOnce(
             configuration: $0.0,
             quote: $0.1,
             isCached: false,
-            isOffline: false
+            isOffline: retrying
         )
     }
-    view.stockMarketState = .trading
-    view.stockUpdatedText = "14:32"
+    view.stockMarketState = retrying ? .retrying : .trading
+    view.stockUpdatedText = retrying ? stockQuoteTime(previewStockQuotes[0].fetchedAt) : "14:32"
     view.layoutSubtreeIfNeeded()
     if taskMode == .multipleScrolled || scrollOffset != 0 {
         let firstRow = taskProgressRowRect(index: 0, in: NSRect(
